@@ -361,7 +361,7 @@ pub fn resolve_label<'a>(
 ) -> Result<&'a Element, HmError> {
     let candidates: Vec<&Element> = elements
         .iter()
-        .filter(|e| kind.map_or(true, |k| e.class == k))
+        .filter(|e| kind.is_none_or(|k| e.class == k))
         .collect();
 
     // 逐级放宽，命中即停：较严格的层级有结果时绝不看更宽松的层级，

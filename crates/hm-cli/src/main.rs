@@ -1,4 +1,4 @@
-//! hmos CLI：doctor / elements / act / tap / text / key / capabilities / screenshot / logs / deploy / lease。
+//! hmos CLI：doctor / elements / act / tap / text / key / capabilities / flow / screenshot / logs / deploy / lease。
 
 use clap::{Parser, Subcommand};
 use hm_core::error::HmError;
@@ -66,6 +66,61 @@ enum Cmd {
         #[command(subcommand)]
         action: LeaseAction,
     },
+    /// 保存的动作序列：list / info / validate / run。
+    Flow {
+        #[command(subcommand)]
+        action: FlowAction,
+    },
+}
+
+#[derive(clap::Subcommand)]
+enum FlowAction {
+    /// 列出 flow 仓库（HMOS_USE_FLOWS_DIR 或 ~/.hmos-use/flows）。
+    List {
+        #[arg(long)]
+        app: Option<String>,
+        #[arg(long)]
+        category: Option<String>,
+    },
+    /// 查看 flow 元信息与步骤清单。
+    Info { flow: String },
+    /// 离线校验 flow 文件，打印步骤计划。
+    Validate { flow: String },
+    /// 运行 flow；事件以 JSON 行输出到 stderr，并写入运行目录的 events.jsonl。
+    Run {
+        /// `<category>/<slug>` 或 JSON 文件路径。
+        flow: String,
+        /// 输入值，可重复：--input nick=Ann
+        #[arg(long = "input", value_parser = parse_kv)]
+        inputs: Vec<(String, String)>,
+        /// 从第 N 步开始（含）。
+        #[arg(long, default_value_t = 1)]
+        from: usize,
+        /// 到第 M 步结束（含）。
+        #[arg(long)]
+        to: Option<usize>,
+        /// 只打印计划，不连接设备。
+        #[arg(long)]
+        dry_run: bool,
+        /// risk=side_effect 的 flow 必须显式确认。
+        #[arg(long)]
+        confirm: bool,
+        /// 同时放大 wait_for 超时、pause 与 settle_ms；真机建议 2。
+        #[arg(long, default_value_t = 1.0)]
+        timeout_scale: f64,
+        /// 跳过开跑前的读屏检查。
+        #[arg(long)]
+        no_preflight: bool,
+        /// 每步结束后截图到运行目录。
+        #[arg(long)]
+        screenshot_each: bool,
+    },
+}
+
+fn parse_kv(s: &str) -> Result<(String, String), String> {
+    s.split_once('=')
+        .map(|(k, v)| (k.to_string(), v.to_string()))
+        .ok_or_else(|| format!("期望 name=value，收到 \"{s}\""))
 }
 
 #[derive(clap::Subcommand)]
@@ -183,6 +238,7 @@ fn run(cli: &Cli) -> Result<String, HmError> {
                 ))
             }
         }
+        Cmd::Flow { action } => run_flow_cmd(cli, action),
         Cmd::Lease { action } => {
             let mgr = LeaseManager::new()?;
             let target = cli.target.clone().unwrap_or_else(|| "default".into());
@@ -203,6 +259,91 @@ fn run(cli: &Cli) -> Result<String, HmError> {
             }
         }
     }
+}
+
+fn run_flow_cmd(cli: &Cli, action: &FlowAction) -> Result<String, HmError> {
+    use hm_core::flow::{plan_text, run_flow, validate, FlowStore, RunOptions};
+    let store = FlowStore::open()?;
+    match action {
+        FlowAction::List { app, category } => {
+            let entries = store.list(app.as_deref(), category.as_deref());
+            if cli.json {
+                return serde_json::to_string_pretty(&entries).map_err(HmError::from_json);
+            }
+            if entries.is_empty() {
+                return Ok(format!("没有 flow（目录：{}）", store.dir.display()));
+            }
+            Ok(entries
+                .iter()
+                .map(|e| match &e.invalid {
+                    Some(why) => format!("{}  INVALID: {why}", e.id),
+                    None => format!(
+                        "{}  \"{}\"  app={} risk={} steps={}",
+                        e.id,
+                        e.name,
+                        e.app.as_deref().unwrap_or("-"),
+                        e.risk.as_str(),
+                        e.steps
+                    ),
+                })
+                .collect::<Vec<_>>()
+                .join("\n"))
+        }
+        FlowAction::Info { flow } | FlowAction::Validate { flow } => {
+            let (id, f) = store.load(flow)?;
+            let steps = validate(&f)?;
+            let mut out = vec![format!("{id}: \"{}\" — {} 步，校验通过", f.name, steps.len())];
+            if matches!(action, FlowAction::Info { .. }) {
+                if !f.description.is_empty() {
+                    out.push(f.description.clone());
+                }
+                out.push(format!("app={} risk={}", f.app.as_deref().unwrap_or("-"), f.risk.as_str()));
+                for (k, v) in &f.inputs {
+                    out.push(format!("input {k}: {}", v.description));
+                }
+            }
+            out.push(plan_text(&steps, 1, steps.len()));
+            Ok(out.join("\n"))
+        }
+        FlowAction::Run { flow, inputs, from, to, dry_run, confirm, timeout_scale, no_preflight, screenshot_each } => {
+            let (id, f) = store.load(flow)?;
+            let steps = validate(&f)?;
+            if *dry_run {
+                return Ok(format!("dry-run {id}（不连接设备）\n{}", plan_text(&steps, *from, to.unwrap_or(steps.len()))));
+            }
+            let opts = RunOptions {
+                from: *from,
+                to: *to,
+                confirm: *confirm,
+                timeout_scale: *timeout_scale,
+                preflight: !no_preflight,
+                screenshot_each: *screenshot_each,
+                inputs: inputs.iter().cloned().collect(),
+            };
+            let run_dir = FlowStore::new_run_dir(&id)?;
+            let mut ok = true;
+            let text = with_session(cli, |sess, dev| {
+                let report = run_flow(&id, &f, &steps, &opts, sess, dev, &sleep_ms, &run_dir, &mut |ev| {
+                    eprintln!("{ev}");
+                })?;
+                ok = report.ok;
+                if cli.json {
+                    serde_json::to_string_pretty(&report).map_err(HmError::from_json)
+                } else {
+                    Ok(report.compact())
+                }
+            })?;
+            if !ok {
+                println!("{text}");
+                std::process::exit(2);
+            }
+            Ok(text)
+        }
+    }
+}
+
+fn sleep_ms(ms: u64) {
+    std::thread::sleep(std::time::Duration::from_millis(ms));
 }
 
 /// 加载该 owner 落盘的会话，执行后写回，保证跨进程的快照引用有效。

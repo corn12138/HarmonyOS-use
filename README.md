@@ -26,6 +26,12 @@ cargo build --release
   {"type":"wait_for","expect":{"app":"com.huawei.hmos.settings"},"timeout_ms":5000},
   {"type":"tap","label":"蓝牙"}]'
 
+# 4c. Flow：保存的步骤序列，离线校验、按步回放、失败给出续跑步号
+./target/release/hmos flow list
+./target/release/hmos flow validate ./draft.json
+./target/release/hmos flow run settings/bluetooth --timeout-scale 2
+./target/release/hmos flow run demo/login --input user=ann --from 4
+
 # 5. 一键开发闭环：构建 → 安装 → 启动 → 等首屏 → 聚合 hilog 报错与 faultlog 崩溃栈
 ./target/release/hmos deploy --project /path/to/harmonyos-app --bundle com.example.app
 
@@ -38,7 +44,7 @@ cargo build --release
 
 ## MCP 接入
 
-`hm-mcp` 是 stdio JSON-RPC MCP Server，默认只暴露 8 个工具（progressive disclosure）：
+`hm-mcp` 是 stdio JSON-RPC MCP Server，默认只暴露 10 个工具（progressive disclosure）：
 
 | 工具 | 用途 |
 | --- | --- |
@@ -49,6 +55,8 @@ cargo build --release
 | `hm_screenshot` | 按需截图（默认不截图） |
 | `hm_debug_logs` | hilog 错误 + faultlog 崩溃栈聚合 |
 | `hm_dev_deploy` | 构建→安装→启动→等首屏→聚合报错 |
+| `hm_flow_list` | 列出已保存的 flow |
+| `hm_flow_run` | 运行 flow（inputs / from / to / confirm / dry_run） |
 | `hm_release` | 释放设备租约 |
 
 Claude Code / Codex 配置示例：
@@ -70,13 +78,41 @@ Claude Code / Codex 配置示例：
 - **租约锁**：同一设备同一时刻只允许一个 owner（`hmos lease acquire --owner <name>`），过期租约自动可回收，活跃会话不可抢占。
 - **失败三件套**：批次失败自动落盘 `failure-elements.json` / `failure.png` / `failure-hilog.txt`（毫秒时间戳对齐）。
 
+## Flow
+
+Flow 存在 `~/.hmos-use/flows/<category>/<slug>.json`（`HMOS_USE_FLOWS_DIR` 可覆盖），每次运行写入 `~/.hmos-use/flow-runs/<flow>/<run-id>/`。
+
+```json
+{
+  "version": 1, "name": "登录", "app": "com.example.app", "category": "demo", "risk": "navigation",
+  "inputs": { "user": { "description": "用户名" } },
+  "steps": [
+    { "kind": "launch_app", "app": "com.example.app" },
+    { "kind": "wait_for", "expect": { "label": "登录" }, "timeout_ms": 10000 },
+    { "kind": "mark", "name": "login_ready" },
+    { "kind": "tap", "label": "跳过", "optional": true, "note": "广告页有时不出现" },
+    { "kind": "type", "label": "请输入用户名", "input": "user" },
+    { "kind": "tap", "label": "登录", "element_kind": "Button", "settle_ms": 1000 },
+    { "kind": "screenshot", "name": "home" }
+  ]
+}
+```
+
+- 顶层字段封闭：`version, name, description, app, category, risk, locale, tags, inputs, example_inputs, verified_on, steps`，拼错即报错。
+- 设备步就是 `act` 的动作，用 `kind` 代替 `type`；运行器步不碰设备：`pause`（≤ 60s，优先用 `wait_for`）、`mark`、`screenshot`。
+- 每步可带 `note`、`optional`（只跳过「确定什么都没发送」的失败）、`settle_ms`（之后读屏登记快照）。
+- 只有 `type` 步能引用 `input`，声明的每个输入都必须被使用；`risk: "side_effect"` 运行需 `--confirm`。
+- `events.jsonl`：`flow_start` / `step_start` / `step_end`（ok、outcome、retry_safe、elapsed_ms）/ `mark` / `step_skipped` / `settled` / `flow_end`，每条带 `ts_ms`、`ts`（UTC）、`t_ms`。输入值不进事件。
+- 失败时写 `failure-elements.json`（输入值替换为 `<input:name>`，其余输入框内容 `<redacted>`）、`failure.png`（不脱敏）、`failure-hilog.txt`。
+- 不自动重试：已有变更生效后失败，按提示读屏后 `--from N` 续跑。
+
 ## 架构
 
 ```
 crates/
   hm-core/   核心内核：hdc 封装、uitest 解析、会话快照、租约、部署闭环
   hm-cli/    hmos 命令行
-  hm-mcp/    stdio MCP Server（8 工具）
+  hm-mcp/    stdio MCP Server（10 工具）
 ```
 
 Phase 2 路线：`uitest` 常驻 daemon socket RPC（读屏 < 150ms）→ `AccessibilityExtensionAbility` + Wi-Fi TLS 伴侣 App。

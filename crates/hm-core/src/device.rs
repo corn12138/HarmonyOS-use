@@ -19,6 +19,10 @@ pub trait Device {
     fn swipe(&self, from: (i32, i32), to: (i32, i32), speed: i32) -> Result<(), HmError>;
     fn key(&self, key: Key) -> Result<(), HmError>;
     fn launch(&self, bundle: &str, ability: &str) -> Result<(), HmError>;
+    /// 截图保存到本机路径。
+    fn screenshot(&self, local: &std::path::Path) -> Result<(), HmError>;
+    /// 最近的错误日志与崩溃栈（紧凑文本），用于失败现场。
+    fn recent_errors(&self) -> Result<String, HmError>;
 }
 
 #[cfg(test)]
@@ -94,6 +98,12 @@ pub mod fake {
         }
         fn launch(&self, bundle: &str, ability: &str) -> Result<(), HmError> {
             self.record(format!("launch {bundle}/{ability}"))
+        }
+        fn screenshot(&self, local: &std::path::Path) -> Result<(), HmError> {
+            std::fs::write(local, b"fake-png").map_err(HmError::from_io)
+        }
+        fn recent_errors(&self) -> Result<String, HmError> {
+            Ok("fake: no errors".into())
         }
     }
 }

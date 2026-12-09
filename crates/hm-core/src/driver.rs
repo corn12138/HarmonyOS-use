@@ -94,6 +94,12 @@ impl<'a> UiDriver<'a> {
 }
 
 impl Device for UiDriver<'_> {
+    fn screenshot(&self, local: &std::path::Path) -> Result<(), HmError> {
+        self.screen_cap(&local.to_string_lossy())
+    }
+    fn recent_errors(&self) -> Result<String, HmError> {
+        crate::hilog::collect(self.hdc, self.target.as_deref(), 50).map(|r| r.compact())
+    }
     fn layout(&self) -> Result<Layout, HmError> {
         self.read_layout()
     }

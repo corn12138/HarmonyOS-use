@@ -41,6 +41,19 @@ hmos act '[{"type":"tap","label":"设置"},
 - 失败报告含 `resume:` 时只从提示的步号续跑，不要整批重放。
 - 全部动作与字段：`hmos capabilities`。
 
+## Flow（重复走的路径存成文件）
+
+```bash
+hmos flow list                                   # 先看有没有现成的
+hmos flow run settings/bluetooth --timeout-scale 2
+hmos flow run demo/login --input user=ann --from 4
+```
+
+- 失败报告给出 `resume:` 时，先 `hmos elements` 读屏，再按提示的 `--from N` 续跑；不要从头重跑。
+- 失败现场在报告的 `run_dir`：`failure-elements.json`、`failure.png`、`failure-hilog.txt`、`events.jsonl`。
+- `risk: side_effect` 的 flow 会产生外部影响，运行前要用户确认后才加 `--confirm`。
+- 写新 flow 后先 `hmos flow validate <file>`（离线，不需要设备）。
+
 ## 开发调试闭环（AI 改完代码后首选）
 
 ```bash
@@ -67,4 +80,6 @@ hmos deploy --project /path/to/app --bundle com.example.app
 | `hmos screenshot` | `hm_screenshot` |
 | `hmos logs` | `hm_debug_logs` |
 | `hmos deploy ...` | `hm_dev_deploy` |
+| `hmos flow list` | `hm_flow_list` |
+| `hmos flow run ...` | `hm_flow_run` |
 | `hmos lease release` | `hm_release` |

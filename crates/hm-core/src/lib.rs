@@ -5,6 +5,7 @@ pub mod device;
 pub mod doctor;
 pub mod driver;
 pub mod error;
+pub mod flow;
 pub mod hdc;
 pub mod hilog;
 pub mod lease;

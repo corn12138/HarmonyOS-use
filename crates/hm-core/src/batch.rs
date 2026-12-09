@@ -51,6 +51,17 @@ pub fn run_batch(
     steps: &[Action],
     sleep: &dyn Fn(u64),
 ) -> BatchReport {
+    run_batch_opts(sess, dev, steps, sleep, true)
+}
+
+/// `observe=false` 跳过末尾读屏：flow 一步一批，每步都读屏会让耗时翻倍。
+pub fn run_batch_opts(
+    sess: &mut Session,
+    dev: &dyn Device,
+    steps: &[Action],
+    sleep: &dyn Fn(u64),
+    observe: bool,
+) -> BatchReport {
     let started = Instant::now();
     let baseline: Vec<Element> = sess.latest().map(|s| s.elements.clone()).unwrap_or_default();
     let mut reports = Vec::with_capacity(steps.len());
@@ -101,7 +112,7 @@ pub fn run_batch(
             None
         }
     });
-    let observation = sess.observe(dev, &baseline);
+    let observation = if observe { sess.observe(dev, &baseline) } else { None };
     BatchReport {
         ok: stopped_at.is_none(),
         total: steps.len(),

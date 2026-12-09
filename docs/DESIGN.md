@@ -24,6 +24,7 @@ crates/hm-core/src/
   device.rs   Device trait（真机 UiDriver / 单测 FakeDevice）
   action.rs   统一动作模型：字段表驱动校验 + capabilities + label 定位
   batch.rs    批处理执行器：先解析定位再注入、首败即停、续跑提示、末尾一次增量观测
+  flow.rs     Flow v1：封闭格式 + 离线校验 + 一步一批回放 + events.jsonl + 失败现场 + 仓库
   session.rs  快照登记（可落盘）+ 增量观测 + 租约守卫
   lease.rs    文件租约锁（owner/ttl/过期回收；Phase 2 迁移为设备进程锁）
   hilog.rs    hilog 错误聚合 + faultlog 崩溃栈读取
@@ -42,11 +43,13 @@ crates/hm-core/src/
 
 6. **一张字段表驱动校验与 capabilities**：`action::ACTIONS` 同时是解析白名单、错误文案和 `hm_capabilities` 输出，单测逐项解析保证三者不漂移。
 7. **定位先于注入**：所有定位（快照锚点 / label / 比例坐标）在发送任何 uiInput 前解析完；这一段的失败一律 Rejected，发送之后的失败才是 Unknown。
+8. **Flow 一步一批**：每个设备步单独交给 batch 执行器（跳过末尾读屏），因此每步有独立 outcome/耗时/失败现场；`optional` 只放过 Rejected（确定未发送），Unknown 一律中止。
 
 ## 四、Phase 2 路线
 
 0. ✅ 统一动作模型 `act` + `wait_for` + label 定位 + CLI 快照落盘（已完成）。
 1. `uitest` daemon socket RPC 常驻连接（读屏 P50 < 150ms，见 SPEC 指标）。
 2. `AccessibilityExtensionAbility` 伴侣 App：Wi-Fi TLS 直连，脱离 USB。
-3. Flow：`~/.hmos-use/flows/` 存 v1 步骤文件，`flow validate/run --from N`、events.jsonl 与失败三件套（复用 batch 执行器，一步一批）。
+3. ✅ Flow：v1 文件、`flow list/info/validate/run`（`--from/--to/--input/--confirm/--timeout-scale`）、events.jsonl 与失败三件套。
+   待做：`flow draft` 录制（按 owner 记录 act 步骤导出草稿）、`publish/report/update`（共享 flow 仓库）。
 4. 多设备 `--target` 并行与设备池。

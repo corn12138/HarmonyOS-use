@@ -1,8 +1,8 @@
 //! hm-mcp：stdio JSON-RPC MCP Server。
 //!
-//! 默认只暴露 8 个高频工具（progressive disclosure）：
+//! 默认只暴露 10 个高频工具（progressive disclosure）：
 //! hm_status / hm_capabilities / hm_elements / hm_run_steps / hm_screenshot /
-//! hm_debug_logs / hm_dev_deploy / hm_release。
+//! hm_debug_logs / hm_dev_deploy / hm_flow_list / hm_flow_run / hm_release。
 //! 文本返回保持紧凑（省上下文 Token）。
 
 use hm_core::error::HmError;
@@ -74,6 +74,8 @@ fn call_tool(params: &Value, session: &Arc<Mutex<Session>>) -> Value {
         "hm_screenshot" => tool_screenshot(&args, session),
         "hm_debug_logs" => tool_debug_logs(&args),
         "hm_dev_deploy" => tool_dev_deploy(&args, session),
+        "hm_flow_list" => tool_flow_list(&args),
+        "hm_flow_run" => tool_flow_run(&args, session),
         "hm_release" => tool_release(&args),
         other => return tool_error(&format!("未知工具 {other}")),
     };
@@ -189,6 +191,67 @@ fn tool_dev_deploy(args: &Value, session: &Arc<Mutex<Session>>) -> Result<String
     ))
 }
 
+fn tool_flow_list(args: &Value) -> Result<String, HmError> {
+    let store = hm_core::flow::FlowStore::open()?;
+    let s = |k: &str| args.get(k).and_then(Value::as_str);
+    let entries = store.list(s("app"), s("category"));
+    if entries.is_empty() {
+        return Ok(format!("没有 flow（目录：{}）", store.dir.display()));
+    }
+    Ok(entries
+        .iter()
+        .map(|e| match &e.invalid {
+            Some(why) => format!("{} INVALID: {why}", e.id),
+            None => format!("{} \"{}\" risk={} steps={}", e.id, e.name, e.risk.as_str(), e.steps),
+        })
+        .collect::<Vec<_>>()
+        .join("\n"))
+}
+
+fn tool_flow_run(args: &Value, session: &Arc<Mutex<Session>>) -> Result<String, HmError> {
+    use hm_core::flow::{plan_text, run_flow, validate, FlowStore, RunOptions};
+    let id_arg = args.get("flow").and_then(Value::as_str).ok_or_else(|| {
+        HmError::invalid_action("缺少 flow 参数（`<category>/<slug>` 或文件路径）。", "")
+    })?;
+    let store = FlowStore::open()?;
+    let (id, f) = store.load(id_arg)?;
+    let steps = validate(&f)?;
+    let u = |k: &str| args.get(k).and_then(Value::as_u64).map(|v| v as usize);
+    let opts = RunOptions {
+        from: u("from").unwrap_or(1),
+        to: u("to"),
+        confirm: args.get("confirm").and_then(Value::as_bool).unwrap_or(false),
+        timeout_scale: args.get("timeout_scale").and_then(Value::as_f64).unwrap_or(1.0),
+        preflight: args.get("preflight").and_then(Value::as_bool).unwrap_or(true),
+        screenshot_each: false,
+        inputs: args
+            .get("inputs")
+            .and_then(Value::as_object)
+            .map(|m| m.iter().map(|(k, v)| (k.clone(), v.as_str().map(str::to_string).unwrap_or_else(|| v.to_string()))).collect())
+            .unwrap_or_default(),
+    };
+    if args.get("dry_run").and_then(Value::as_bool).unwrap_or(false) {
+        return Ok(format!("dry-run {id}\n{}", plan_text(&steps, opts.from, opts.to.unwrap_or(steps.len()))));
+    }
+    let hdc = Hdc::detect()?;
+    let mut sess = session.lock().unwrap();
+    let dev = UiDriver::new(&hdc, sess.target.as_deref());
+    let run_dir = FlowStore::new_run_dir(&id)?;
+    let report = run_flow(&id, &f, &steps, &opts, &mut sess, &dev, &|ms| {
+        std::thread::sleep(std::time::Duration::from_millis(ms))
+    }, &run_dir, &mut |_| {})?;
+    if report.ok {
+        Ok(report.compact())
+    } else {
+        Err(HmError::new(
+            hm_core::error::FailureKind::InvalidAction,
+            report.compact(),
+            if report.retry_safe { "修正后可重跑。" } else { "按 resume 提示用 from 续跑，不要从头重跑。" },
+            String::new(),
+        ))
+    }
+}
+
 fn tool_release(args: &Value) -> Result<String, HmError> {
     let mgr = LeaseManager::new()?;
     let target = args.get("target").and_then(Value::as_str).unwrap_or("default");
@@ -227,6 +290,22 @@ fn tool_defs() -> Value {
             "type":"object",
             "properties":{"project":{"type":"string"},"bundle":{"type":"string"},"ability":{"type":"string"}},
             "required":["project","bundle"]
+        })),
+        obj("hm_flow_list", "列出已保存的 flow（可按 app / category 过滤）", json!({
+            "type":"object","properties":{"app":{"type":"string"},"category":{"type":"string"}}
+        })),
+        obj("hm_flow_run", "运行已保存的 flow：每步单独执行与记录，首败即停不重试；失败给出 from 续跑步号与 run_dir 里的失败现场", json!({
+            "type":"object",
+            "properties":{
+                "flow":{"type":"string","description":"<category>/<slug> 或 JSON 文件路径"},
+                "inputs":{"type":"object","additionalProperties":{"type":"string"}},
+                "from":{"type":"integer"},"to":{"type":"integer"},
+                "confirm":{"type":"boolean","description":"risk=side_effect 时必须为 true"},
+                "dry_run":{"type":"boolean"},
+                "timeout_scale":{"type":"number"},
+                "preflight":{"type":"boolean"}
+            },
+            "required":["flow"]
         })),
         obj("hm_release", "释放设备租约", json!({"type":"object","properties":{}})),
     ])
