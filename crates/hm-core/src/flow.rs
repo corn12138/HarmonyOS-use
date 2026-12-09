@@ -4,7 +4,7 @@
 //! 任何一步都不自动重试；已有变更生效后失败，只给出 `--from N` 的续跑提示。
 
 use crate::action::{parse_action, Action};
-use crate::batch::run_batch_opts;
+use crate::batch::{run_batch_opts, Replay};
 use crate::device::Device;
 use crate::error::{FailureKind, HmError};
 use crate::lease::{now_ms, LeaseManager};
@@ -281,6 +281,9 @@ pub struct FlowReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_hint: Option<String>,
     pub elapsed_ms: u64,
+    /// 成功设备步的可回放形式；默认不进草稿，`--record-trail` 时由调用方记录。
+    #[serde(skip)]
+    pub replays: Vec<Replay>,
 }
 
 impl FlowReport {
@@ -370,6 +373,7 @@ pub fn run_flow(
     let mut skipped = 0usize;
     let mut applied = 0usize;
     let mut failure: Option<(usize, Outcome, String, Option<Value>)> = None;
+    let mut replays = Vec::new();
 
     for (i, step) in steps.iter().enumerate() {
         let n = i + 1;
@@ -378,7 +382,15 @@ pub fn run_flow(
         }
         log.emit("step_start", json!({"step": n, "action": step.describe()}));
         let t0 = now_ms();
-        let (outcome, headline, error) = exec_step(step, opts, sess, dev, sleep, run_dir, &mut log);
+        let (outcome, headline, error, replay) = exec_step(step, opts, sess, dev, sleep, run_dir, &mut log);
+        if let Some(mut r) = replay {
+            // flow 里引用 input 的 type 步，录进草稿时仍保持 input 引用。
+            if let Some(name) = &step.input {
+                r.step.insert("input".into(), name.clone().into());
+                r.typed = None;
+            }
+            replays.push(r);
+        }
         let ok = outcome == Outcome::Applied;
         if ok && step.mutates() {
             applied += 1;
@@ -434,6 +446,7 @@ pub fn run_flow(
             headline: format!("flow {flow_id} 完成：第 {}–{to} 步全部通过。", opts.from),
             resume_hint: None,
             elapsed_ms,
+            replays: vec![],
         },
         Some((n, outcome, headline, error)) => {
             capture_failure(dev, run_dir, opts);
@@ -467,6 +480,7 @@ pub fn run_flow(
                 headline: h,
                 resume_hint,
                 elapsed_ms,
+                replays: vec![],
             }
         }
     };
@@ -474,7 +488,7 @@ pub fn run_flow(
         "flow_end",
         json!({"ok": report.ok, "failed_step": report.failed_step, "applied_actions": applied, "retry_safe": report.retry_safe}),
     );
-    Ok(report)
+    Ok(FlowReport { replays, ..report })
 }
 
 fn check_inputs(flow: &Flow, steps: &[Step], opts: &RunOptions) -> Result<(), HmError> {
@@ -507,19 +521,19 @@ fn exec_step(
     sleep: &dyn Fn(u64),
     run_dir: &Path,
     log: &mut EventLog,
-) -> (Outcome, String, Option<Value>) {
+) -> (Outcome, String, Option<Value>, Option<Replay>) {
     match &step.kind {
         StepKind::Pause { ms } => {
             sleep(scaled(*ms, opts.timeout_scale));
-            (Outcome::Applied, format!("暂停 {ms}ms"), None)
+            (Outcome::Applied, format!("暂停 {ms}ms"), None, None)
         }
         StepKind::Mark { name } => {
             log.emit("mark", json!({"name": name}));
-            (Outcome::Applied, format!("mark {name}"), None)
+            (Outcome::Applied, format!("mark {name}"), None, None)
         }
         StepKind::Screenshot { name } => match dev.screenshot(&run_dir.join(format!("{name}.png"))) {
-            Ok(()) => (Outcome::Applied, format!("已截图 {name}.png"), None),
-            Err(e) => (Outcome::Rejected, e.headline.clone(), Some(e.to_json())),
+            Ok(()) => (Outcome::Applied, format!("已截图 {name}.png"), None, None),
+            Err(e) => (Outcome::Rejected, e.headline.clone(), Some(e.to_json()), None),
         },
         StepKind::Device(action) => {
             let mut action = action.clone();
@@ -531,7 +545,7 @@ fn exec_step(
             }
             let r = run_batch_opts(sess, dev, std::slice::from_ref(&action), sleep, false);
             let s = r.steps.into_iter().next().expect("单步批次必有一个结果");
-            (s.outcome, s.headline, s.error)
+            (s.outcome, s.headline, s.error, s.replay)
         }
     }
 }
@@ -664,6 +678,36 @@ impl FlowStore {
         }
         out.sort_by(|a, b| a.id.cmp(&b.id));
         out
+    }
+
+    /// 校验后写入仓库：`id` 为 `<category>/<slug>`，未写 category 时取 ID 的第一段。
+    pub fn publish(&self, flow: &Flow, id: &str, overwrite: bool) -> Result<PathBuf, HmError> {
+        let parts: Vec<&str> = id.split('/').collect();
+        let ok_part = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        if parts.len() != 2 || !parts.iter().all(|p| ok_part(p)) {
+            return Err(HmError::invalid_action(
+                format!("flow ID \"{id}\" 必须是 <category>/<slug>，只含字母、数字、-、_"),
+                "",
+            ));
+        }
+        validate(flow)?;
+        let mut flow = flow.clone();
+        if flow.category.is_none() {
+            flow.category = Some(parts[0].to_string());
+        }
+        let path = self.dir.join(format!("{id}.json"));
+        if path.exists() && !overwrite {
+            return Err(HmError::new(
+                FailureKind::InvalidAction,
+                format!("flow {id} 已存在，未覆盖。"),
+                "确认要替换时加 --overwrite（MCP: overwrite:true）。",
+                path.display().to_string(),
+            ));
+        }
+        std::fs::create_dir_all(path.parent().unwrap_or(&self.dir)).map_err(HmError::from_io)?;
+        let body = serde_json::to_vec_pretty(&flow).map_err(HmError::from_json)?;
+        std::fs::write(&path, body).map_err(HmError::from_io)?;
+        Ok(path)
     }
 
     /// 本次运行的目录：~/.hmos-use/flow-runs/<flow>/<UTC 时间戳>。
@@ -863,6 +907,34 @@ mod tests {
         assert!(store.list(Some("com.other"), None).is_empty());
         assert_eq!(store.load("demo/login").unwrap().1.name, "登录");
         assert!(store.load("../etc/passwd").is_err());
+    }
+
+    #[test]
+    fn publish_sets_category_and_refuses_overwrite() {
+        let dir = tmp("publish");
+        let store = FlowStore { dir: dir.clone() };
+        let mut f = sample();
+        f.category = None;
+        let p = store.publish(&f, "auth/login", false).unwrap();
+        assert!(p.ends_with("auth/login.json"));
+        assert_eq!(store.load("auth/login").unwrap().1.category.as_deref(), Some("auth"));
+        assert!(store.publish(&f, "auth/login", false).unwrap_err().headline.contains("已存在"));
+        assert!(store.publish(&f, "auth/login", true).is_ok());
+        assert!(store.publish(&f, "../x", false).is_err());
+        assert!(store.publish(&f, "nocategory", false).is_err());
+    }
+
+    #[test]
+    fn run_returns_replays_keeping_input_refs() {
+        let f = sample();
+        let steps = validate(&f).unwrap();
+        let dev = FakeDevice::new(vec![login_screen()]);
+        let opts = RunOptions { inputs: [("user".into(), "ann".into())].into(), ..Default::default() };
+        let r = run_flow("x", &f, &steps, &opts, &mut session(), &dev, &no_sleep, &tmp("trail"), &mut |_| {}).unwrap();
+        // launch, wait_for, type, tap（optional 跳过的与 mark 不算）
+        assert_eq!(r.replays.len(), 4);
+        assert_eq!(r.replays[2].step["input"], "user");
+        assert!(r.replays[2].typed.is_none());
     }
 
     #[test]

@@ -13,7 +13,20 @@ use crate::outcome::{ActionResult, Observation, Outcome};
 use crate::session::{find_anchor, Session};
 use crate::uitest::{Element, Layout};
 use serde::Serialize;
+use serde_json::{json, Map, Value};
 use std::time::Instant;
+
+/// 一个成功步骤的可回放形式，供 flow draft 录制。
+#[derive(Debug, Clone, PartialEq)]
+pub struct Replay {
+    /// flow 步骤 JSON（kind 写法）。type 步不含 text，文本在 `typed` 里单独保存。
+    pub step: Map<String, Value>,
+    pub typed: Option<String>,
+    /// 非 None 表示回放可能不可靠（如坐标定位），值为原因。
+    pub fragile: Option<&'static str>,
+    /// 执行时的前台应用（读过屏才知道）。
+    pub app: Option<String>,
+}
 
 #[derive(Debug, Clone, Serialize)]
 pub struct StepReport {
@@ -25,6 +38,8 @@ pub struct StepReport {
     pub elapsed_ms: u64,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub error: Option<serde_json::Value>,
+    #[serde(skip)]
+    pub replay: Option<Replay>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -71,11 +86,11 @@ pub fn run_batch_opts(
 
     for (i, action) in steps.iter().enumerate() {
         let t0 = Instant::now();
-        let res = if action.mutates() && !lease_checked {
+        let (res, replay) = if action.mutates() && !lease_checked {
             lease_checked = true;
             match sess.guard_lease() {
                 Ok(()) => exec(sess, dev, action, sleep),
-                Err(e) => ActionResult::rejected(action.name(), e.headline.clone(), e.to_json()),
+                Err(e) => (ActionResult::rejected(action.name(), e.headline.clone(), e.to_json()), None),
             }
         } else {
             exec(sess, dev, action, sleep)
@@ -91,6 +106,7 @@ pub fn run_batch_opts(
             headline: res.headline,
             elapsed_ms: t0.elapsed().as_millis() as u64,
             error: res.error,
+            replay: if failed { None } else { replay },
         });
         if failed {
             stopped_at = Some(i + 1);
@@ -127,28 +143,41 @@ pub fn run_batch_opts(
     }
 }
 
-fn exec(sess: &Session, dev: &dyn Device, action: &Action, sleep: &dyn Fn(u64)) -> ActionResult {
+fn exec(sess: &Session, dev: &dyn Device, action: &Action, sleep: &dyn Fn(u64)) -> (ActionResult, Option<Replay>) {
     let name = action.name();
-    let reject = |e: HmError| ActionResult::rejected(name, e.headline.clone(), e.to_json());
+    let reject = |e: HmError| (ActionResult::rejected(name, e.headline.clone(), e.to_json()), None);
+    let mut step = Map::new();
+    step.insert("kind".into(), name.into());
+    let mut fragile = None;
+    let mut typed = None;
+    let mut app = None;
 
     // 先把定位全部解析成坐标：这一段失败时设备上什么都没发生。
     let sent: Result<String, HmError> = match action {
         Action::Tap(t) | Action::LongPress(t) => {
-            let (p, el) = match resolve(sess, dev, t) {
+            let r = match resolve(sess, dev, t) {
                 Ok(v) => v,
                 Err(e) => return reject(e),
             };
-            let r = if matches!(action, Action::Tap(_)) { dev.click(p.0, p.1) } else { dev.long_click(p.0, p.1) };
-            r.map(|_| format!("已{} {} @({},{})", if name == "tap" { "点击" } else { "长按" }, label_of(el.as_ref()), p.0, p.1))
+            fragile = replay_target(t, &r, &mut step, true);
+            app = r.app();
+            let p = r.point;
+            let sent = if matches!(action, Action::Tap(_)) { dev.click(p.0, p.1) } else { dev.long_click(p.0, p.1) };
+            sent.map(|_| format!("已{} {} @({},{})", if name == "tap" { "点击" } else { "长按" }, label_of(r.el.as_ref()), p.0, p.1))
         }
         Action::Type { text, target } => {
             let at = match target {
                 Some(t) => match resolve(sess, dev, t) {
-                    Ok((p, _)) => Some(p),
+                    Ok(r) => {
+                        fragile = replay_target(t, &r, &mut step, true);
+                        app = r.app();
+                        Some(r.point)
+                    }
                     Err(e) => return reject(e),
                 },
                 None => None,
             };
+            typed = Some(text.clone());
             dev.input_text(at, text).map(|_| format!("已输入 {} 个字符。", text.chars().count()))
         }
         Action::Swipe { from, to, speed } => {
@@ -160,18 +189,30 @@ fn exec(sess: &Session, dev: &dyn Device, action: &Action, sleep: &dyn Fn(u64)) 
             } else {
                 None
             };
+            for (k, v) in [("x1", from.0), ("y1", from.1), ("x2", to.0), ("y2", to.1)] {
+                step.insert(k.into(), json!(v));
+            }
+            step.insert("speed".into(), json!(speed));
+            fragile = Some("swipe 使用坐标");
             let a = to_px(*from, screen);
             let b = to_px(*to, screen);
             dev.swipe(a, b, *speed).map(|_| format!("已滑动 ({},{})→({},{})", a.0, a.1, b.0, b.1))
         }
         Action::Scroll { direction, target } => {
+            step.insert("direction".into(), format!("{direction:?}").to_lowercase().into());
             let region = match target {
                 Some(Target::Point { .. }) => {
                     return reject(HmError::invalid_action("scroll 的容器只能用 snapshot+element 或 label 指定。", ""))
                 }
                 Some(t) => match resolve(sess, dev, t) {
-                    Ok((_, Some(el))) => el.bounds,
-                    Ok((_, None)) => unreachable!("非坐标定位必有元素"),
+                    Ok(r) => {
+                        fragile = replay_target(t, &r, &mut step, false);
+                        app = r.app();
+                        match r.el {
+                            Some(el) => el.bounds,
+                            None => unreachable!("非坐标定位必有元素"),
+                        }
+                    }
                     Err(e) => return reject(e),
                 },
                 None => match dev.layout().and_then(screen_of) {
@@ -184,22 +225,108 @@ fn exec(sess: &Session, dev: &dyn Device, action: &Action, sleep: &dyn Fn(u64)) 
         }
         Action::Back => dev.key(Key::Back).map(|_| "已按返回键。".into()),
         Action::Home => dev.key(Key::Home).map(|_| "已回到桌面。".into()),
-        Action::LaunchApp { app, ability } => dev.launch(app, ability).map(|_| format!("已启动 {app}/{ability}。")),
+        Action::LaunchApp { app: bundle, ability } => {
+            step.insert("app".into(), bundle.clone().into());
+            step.insert("ability".into(), ability.clone().into());
+            app = Some(bundle.clone());
+            dev.launch(bundle, ability).map(|_| format!("已启动 {bundle}/{ability}。"))
+        }
         Action::WaitFor { expect, timeout_ms, poll_ms } => {
-            return wait_for(dev, expect, *timeout_ms, *poll_ms, sleep);
+            let res = wait_for(dev, expect, *timeout_ms, *poll_ms, sleep);
+            let mut e = Map::new();
+            if let Some(a) = &expect.app {
+                e.insert("app".into(), a.clone().into());
+            }
+            if let Some(l) = &expect.label {
+                e.insert("label".into(), l.clone().into());
+            }
+            if let Some(k) = &expect.element_kind {
+                e.insert("element_kind".into(), k.clone().into());
+            }
+            if expect.gone {
+                e.insert("gone".into(), true.into());
+            }
+            step.insert("expect".into(), Value::Object(e));
+            step.insert("timeout_ms".into(), json!(timeout_ms));
+            let replay = Replay { step, typed: None, fragile: None, app: expect.app.clone() };
+            return (res, Some(replay));
         }
     };
 
     match sent {
-        Ok(headline) => ActionResult::applied(name, headline, None),
+        Ok(headline) => (ActionResult::applied(name, headline, None), Some(Replay { step, typed, fragile, app })),
         // 命令已发出但报告失败：能确定没生效的（如 aa start 明确报错）算拒绝，其余一律未知。
         Err(e) if matches!(e.kind, FailureKind::StartFailed) => reject(e),
-        Err(e) => ActionResult::unknown(name, &HmError::outcome_unknown(format!("{}：{}", e.headline, e.detail))),
+        Err(e) => (ActionResult::unknown(name, &HmError::outcome_unknown(format!("{}：{}", e.headline, e.detail))), None),
     }
 }
 
-/// 解析定位，返回点击坐标与目标元素（坐标定位时为 None）。
-fn resolve(sess: &Session, dev: &dyn Device, t: &Target) -> Result<((i32, i32), Option<Element>), HmError> {
+/// 定位解析结果：坐标、命中的元素，以及解析时读到的界面（坐标且像素定位时可能没有）。
+struct Resolved {
+    point: (i32, i32),
+    el: Option<Element>,
+    fresh: Option<Layout>,
+}
+
+impl Resolved {
+    fn app(&self) -> Option<String> {
+        self.fresh.as_ref().and_then(|l| l.bundle.clone())
+    }
+}
+
+/// 把定位写成可回放的字段，返回不可靠原因。
+///
+/// 快照 ID 离开本次会话就失效，所以按元素 ID 的定位必须改写成 label：只有在录制当下的界面里
+/// 按该 label（+组件类型）能唯一找回同一个元素时才用，否则退回屏幕比例坐标并标记。
+fn replay_target(t: &Target, r: &Resolved, step: &mut Map<String, Value>, allow_coords: bool) -> Option<&'static str> {
+    match t {
+        Target::Label { label, kind } => {
+            step.insert("label".into(), label.clone().into());
+            if let Some(k) = kind {
+                step.insert("element_kind".into(), k.clone().into());
+            }
+            None
+        }
+        Target::Point { x, y } => {
+            step.insert("x".into(), json!(x));
+            step.insert("y".into(), json!(y));
+            Some("录制时使用坐标定位")
+        }
+        Target::Ref { .. } => {
+            let (Some(el), Some(fresh)) = (&r.el, &r.fresh) else {
+                return Some("元素无法转写为 label");
+            };
+            let label = if !el.text.is_empty() { &el.text } else { &el.hint };
+            if !label.is_empty() {
+                let found = resolve_label(&fresh.elements, label, Some(&el.class));
+                if found.is_ok_and(|f| f.bounds == el.bounds) {
+                    step.insert("label".into(), label.clone().into());
+                    step.insert("element_kind".into(), el.class.clone().into());
+                    return None;
+                }
+            }
+            if !allow_coords {
+                return Some("滚动容器没有唯一 label，回放改为全屏滚动");
+            }
+            let (cx, cy) = el.center();
+            match fresh.screen {
+                Some((w, h)) if w > 0 && h > 0 => {
+                    let round = |v: f64| (v * 1000.0).round() / 1000.0;
+                    step.insert("x".into(), json!(round(cx as f64 / w as f64)));
+                    step.insert("y".into(), json!(round(cy as f64 / h as f64)));
+                }
+                _ => {
+                    step.insert("x".into(), json!(cx));
+                    step.insert("y".into(), json!(cy));
+                }
+            }
+            Some("元素没有唯一 label，已转为坐标")
+        }
+    }
+}
+
+/// 解析定位，返回点击坐标、目标元素与当时的界面。
+fn resolve(sess: &Session, dev: &dyn Device, t: &Target) -> Result<Resolved, HmError> {
     match t {
         Target::Ref { snapshot, element } => {
             let snap = sess.get(snapshot).ok_or_else(|| HmError::snapshot_unknown(snapshot))?;
@@ -209,15 +336,20 @@ fn resolve(sess: &Session, dev: &dyn Device, t: &Target) -> Result<((i32, i32), 
                 .find(|e| &e.id == element)
                 .ok_or_else(|| HmError::element_missing(format!("快照 {snapshot} 中没有 {element}")))?;
             let fresh = dev.layout()?;
-            let anchor = find_anchor(&fresh.elements, el).ok_or_else(|| {
-                HmError::ui_drifted(format!("{element}@{snapshot} [{}] \"{}\" 已不在当前界面", el.class, el.text))
-            })?;
-            Ok((anchor.center(), Some(anchor.clone())))
+            let anchor = find_anchor(&fresh.elements, el)
+                .ok_or_else(|| {
+                    HmError::ui_drifted(format!("{element}@{snapshot} [{}] \"{}\" 已不在当前界面", el.class, el.text))
+                })?
+                .clone();
+            Ok(Resolved { point: anchor.center(), el: Some(anchor), fresh: Some(fresh) })
         }
         Target::Label { label, kind } => {
             let fresh = dev.layout()?;
             match resolve_label(&fresh.elements, label, kind.as_deref()) {
-                Ok(el) => Ok((el.center(), Some(el.clone()))),
+                Ok(el) => {
+                    let el = el.clone();
+                    Ok(Resolved { point: el.center(), el: Some(el), fresh: Some(fresh) })
+                }
                 Err(mut e) => {
                     if e.kind == FailureKind::ElementMissing {
                         e.detail = format!("{}；当前可见：{}", e.detail, visible_labels(&fresh.elements, 15));
@@ -227,8 +359,13 @@ fn resolve(sess: &Session, dev: &dyn Device, t: &Target) -> Result<((i32, i32), 
             }
         }
         Target::Point { x, y } => {
-            let screen = if *x <= 1.0 && *y <= 1.0 { Some(screen_of(dev.layout()?)?) } else { None };
-            Ok((to_px((*x, *y), screen), None))
+            if *x <= 1.0 && *y <= 1.0 {
+                let fresh = dev.layout()?;
+                let screen = screen_of(fresh.clone())?;
+                Ok(Resolved { point: to_px((*x, *y), Some(screen)), el: None, fresh: Some(fresh) })
+            } else {
+                Ok(Resolved { point: to_px((*x, *y), None), el: None, fresh: None })
+            }
         }
     }
 }
@@ -455,6 +592,50 @@ mod tests {
         assert!(!r.ok);
         assert!(r.retry_safe, "只读等待失败不影响重试");
         assert!(r.compact().contains("wait_timeout"));
+    }
+
+    #[test]
+    fn ref_taps_replay_as_unique_label_else_ratio_coords() {
+        // 两个同为 "登录" 的 Text 无法用 label 区分；Button "设置" 可以。
+        let screen = layout(
+            "com.home",
+            vec![
+                el("e1", "Button", "设置", (0, 0, 100, 100)),
+                el("e2", "Text", "登录", (0, 200, 100, 300)),
+                el("e3", "Text", "登录", (0, 400, 100, 500)),
+            ],
+        );
+        let dev = FakeDevice::new(vec![screen.clone()]);
+        let mut s = session();
+        let snap = s.register(screen);
+        let steps = parse_steps(&json!([
+            {"type":"tap","snapshot":snap,"element":"e1"},
+            {"type":"tap","snapshot":snap,"element":"e2"},
+            {"type":"type","text":"secret","label":"设置"},
+            {"type":"wait_for","expect":{"label":"设置"},"timeout_ms":100}
+        ]))
+        .unwrap();
+        let r = run_batch(&mut s, &dev, &steps, &no_sleep);
+        assert!(r.ok, "{}", r.compact());
+        let rp: Vec<&Replay> = r.steps.iter().map(|s| s.replay.as_ref().unwrap()).collect();
+        assert_eq!(Value::Object(rp[0].step.clone()), json!({"kind":"tap","label":"设置","element_kind":"Button"}));
+        assert!(rp[0].fragile.is_none());
+        assert_eq!(Value::Object(rp[1].step.clone()), json!({"kind":"tap","x":0.05,"y":0.125}));
+        assert!(rp[1].fragile.is_some());
+        assert_eq!(rp[2].typed.as_deref(), Some("secret"));
+        assert!(!rp[2].step.contains_key("text"), "文本不进步骤 JSON");
+        assert_eq!(rp[0].app.as_deref(), Some("com.home"));
+        assert_eq!(rp[3].step["kind"], "wait_for");
+    }
+
+    #[test]
+    fn failed_steps_have_no_replay() {
+        let dev = FakeDevice::new(vec![home()]);
+        let mut s = session();
+        let steps = parse_steps(&json!([{"type":"back"},{"type":"tap","label":"不存在"}])).unwrap();
+        let r = run_batch(&mut s, &dev, &steps, &no_sleep);
+        assert!(r.steps[0].replay.is_some());
+        assert!(r.steps[1].replay.is_none());
     }
 
     #[test]

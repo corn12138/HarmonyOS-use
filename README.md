@@ -32,6 +32,12 @@ cargo build --release
 ./target/release/hmos flow run settings/bluetooth --timeout-scale 2
 ./target/release/hmos flow run demo/login --input user=ann --from 4
 
+# 4d. 录制草稿：先开始录制，再正常操作，最后导出并发布
+./target/release/hmos --owner rec flow draft --reset
+./target/release/hmos --owner rec act '{"type":"tap","label":"设置"}'
+./target/release/hmos --owner rec flow draft --out draft.json --name 打开设置
+./target/release/hmos flow publish draft.json --as settings/open
+
 # 5. 一键开发闭环：构建 → 安装 → 启动 → 等首屏 → 聚合 hilog 报错与 faultlog 崩溃栈
 ./target/release/hmos deploy --project /path/to/harmonyos-app --bundle com.example.app
 
@@ -44,7 +50,7 @@ cargo build --release
 
 ## MCP 接入
 
-`hm-mcp` 是 stdio JSON-RPC MCP Server，默认只暴露 10 个工具（progressive disclosure）：
+`hm-mcp` 是 stdio JSON-RPC MCP Server，默认暴露 12 个工具（progressive disclosure）：
 
 | 工具 | 用途 |
 | --- | --- |
@@ -57,6 +63,8 @@ cargo build --release
 | `hm_dev_deploy` | 构建→安装→启动→等首屏→聚合报错 |
 | `hm_flow_list` | 列出已保存的 flow |
 | `hm_flow_run` | 运行 flow（inputs / from / to / confirm / dry_run） |
+| `hm_flow_draft` | 草稿录制：reset 开始，不带参数导出 |
+| `hm_flow_publish` | 校验后发布 flow 到仓库 |
 | `hm_release` | 释放设备租约 |
 
 Claude Code / Codex 配置示例：
@@ -106,13 +114,22 @@ Flow 存在 `~/.hmos-use/flows/<category>/<slug>.json`（`HMOS_USE_FLOWS_DIR` �
 - 失败时写 `failure-elements.json`（输入值替换为 `<input:name>`，其余输入框内容 `<redacted>`）、`failure.png`（不脱敏）、`failure-hilog.txt`。
 - 不自动重试：已有变更生效后失败，按提示读屏后 `--from N` 续跑。
 
+### 草稿录制
+
+- 录制默认关闭：`hmos --owner X flow draft --reset` 开始后，该 owner 成功执行的 act/tap/text/key 才被记下（最多 500 步）；`--stop` 停止并删除。草稿文件权限 0600。
+- 按元素 ID 的步骤会改写成 `label` + `element_kind`（仅当录制当下能唯一找回同一元素）；否则退回屏幕比例坐标，并在 `note` 与导出提示里标出。
+- 输入的文本默认导出为 `input` 引用（不写原文），`--keep-text` 才写入原文。
+- 会切换界面的步骤后面没有 `wait_for` 时，导出会提示补上。
+- flow 运行自身的步骤默认不录，`flow run --record-trail` 才录。
+- `flow publish <file> --as <category>/<slug>`：校验后写入仓库，已存在需 `--overwrite`。
+
 ## 架构
 
 ```
 crates/
   hm-core/   核心内核：hdc 封装、uitest 解析、会话快照、租约、部署闭环
   hm-cli/    hmos 命令行
-  hm-mcp/    stdio MCP Server（10 工具）
+  hm-mcp/    stdio MCP Server（12 工具）
 ```
 
 Phase 2 路线：`uitest` 常驻 daemon socket RPC（读屏 < 150ms）→ `AccessibilityExtensionAbility` + Wi-Fi TLS 伴侣 App。

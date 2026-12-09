@@ -114,6 +114,38 @@ enum FlowAction {
         /// 每步结束后截图到运行目录。
         #[arg(long)]
         screenshot_each: bool,
+        /// 把本次运行的步骤也录进该 owner 的草稿（默认不录）。
+        #[arg(long)]
+        record_trail: bool,
+    },
+    /// 草稿录制：--reset 开始/清空，之后该 owner 成功的 act/tap/text/key 都会被记录；--out 导出。
+    Draft {
+        /// 清空并开始录制。
+        #[arg(long)]
+        reset: bool,
+        /// 停止录制并删除草稿。
+        #[arg(long, conflicts_with_all = ["reset", "out"])]
+        stop: bool,
+        /// 导出到文件；不给则打印到 stdout。
+        #[arg(long)]
+        out: Option<String>,
+        /// flow 名称。
+        #[arg(long, default_value = "draft")]
+        name: String,
+        /// 把录制时输入的原文写进 type 步（默认改为 input 引用，不导出原文）。
+        #[arg(long)]
+        keep_text: bool,
+    },
+    /// 校验后把 flow 文件发布到仓库。
+    Publish {
+        /// 草稿或 flow 的 JSON 文件路径。
+        file: String,
+        /// 目标 ID：<category>/<slug>。
+        #[arg(long = "as")]
+        id: String,
+        /// 同名 flow 已存在时覆盖。
+        #[arg(long)]
+        overwrite: bool,
     },
 }
 
@@ -262,7 +294,8 @@ fn run(cli: &Cli) -> Result<String, HmError> {
 }
 
 fn run_flow_cmd(cli: &Cli, action: &FlowAction) -> Result<String, HmError> {
-    use hm_core::flow::{plan_text, run_flow, validate, FlowStore, RunOptions};
+    use hm_core::draft::{DraftLog, ExportOptions};
+    use hm_core::flow::{parse_flow, plan_text, run_flow, validate, FlowStore, RunOptions};
     let store = FlowStore::open()?;
     match action {
         FlowAction::List { app, category } => {
@@ -305,7 +338,55 @@ fn run_flow_cmd(cli: &Cli, action: &FlowAction) -> Result<String, HmError> {
             out.push(plan_text(&steps, 1, steps.len()));
             Ok(out.join("\n"))
         }
-        FlowAction::Run { flow, inputs, from, to, dry_run, confirm, timeout_scale, no_preflight, screenshot_each } => {
+        FlowAction::Draft { reset, stop, out, name, keep_text } => {
+            if *stop {
+                return Ok(if DraftLog::stop(&cli.owner)? {
+                    format!("已停止录制并删除 {} 的草稿。", cli.owner)
+                } else {
+                    format!("{} 没有在录制。", cli.owner)
+                });
+            }
+            if *reset {
+                DraftLog::start(&cli.owner)?;
+                return Ok(format!(
+                    "已开始为 owner={} 录制：之后用同一 --owner 执行的成功步骤都会记下；导出：hmos --owner {} flow draft --out draft.json",
+                    cli.owner, cli.owner
+                ));
+            }
+            let draft = DraftLog::active(&cli.owner).ok_or_else(|| {
+                HmError::new(
+                    hm_core::error::FailureKind::InvalidAction,
+                    format!("owner={} 没有在录制。", cli.owner),
+                    format!("先 `hmos --owner {} flow draft --reset` 开始录制。", cli.owner),
+                    String::new(),
+                )
+            })?;
+            let (flow, warnings) = draft.to_flow(&ExportOptions { name: name.clone(), keep_text: *keep_text })?;
+            let body = serde_json::to_string_pretty(&flow).map_err(HmError::from_json)?;
+            for w in &warnings {
+                eprintln!("复查：{w}");
+            }
+            match out {
+                Some(path) => {
+                    std::fs::write(path, &body).map_err(HmError::from_io)?;
+                    let steps = validate(&flow)?;
+                    Ok(format!(
+                        "草稿已导出：{path}（{} 步，{} 条需复查；risk 默认 navigation，会下单/发消息请改为 side_effect）\n{}",
+                        steps.len(),
+                        warnings.len(),
+                        plan_text(&steps, 1, steps.len())
+                    ))
+                }
+                None => Ok(body),
+            }
+        }
+        FlowAction::Publish { file, id, overwrite } => {
+            let raw = std::fs::read_to_string(file).map_err(HmError::from_io)?;
+            let f = parse_flow(&raw)?;
+            let path = store.publish(&f, id, *overwrite)?;
+            Ok(format!("已发布 {id} → {}", path.display()))
+        }
+        FlowAction::Run { flow, inputs, from, to, dry_run, confirm, timeout_scale, no_preflight, screenshot_each, record_trail } => {
             let (id, f) = store.load(flow)?;
             let steps = validate(&f)?;
             if *dry_run {
@@ -327,6 +408,9 @@ fn run_flow_cmd(cli: &Cli, action: &FlowAction) -> Result<String, HmError> {
                     eprintln!("{ev}");
                 })?;
                 ok = report.ok;
+                if *record_trail {
+                    DraftLog::record_if_active(&cli.owner, &report.replays);
+                }
                 if cli.json {
                     serde_json::to_string_pretty(&report).map_err(HmError::from_json)
                 } else {
@@ -370,6 +454,7 @@ fn run_steps(cli: &Cli, steps: &[Action]) -> Result<String, HmError> {
     let mut failed = false;
     let text = with_session(cli, |sess, dev| {
         let report = run_batch(sess, dev, steps, &|ms| std::thread::sleep(std::time::Duration::from_millis(ms)));
+        hm_core::draft::DraftLog::record_if_active(&cli.owner, report.steps.iter().filter_map(|s| s.replay.as_ref()));
         failed = !report.ok;
         if cli.json {
             serde_json::to_string_pretty(&report).map_err(HmError::from_json)

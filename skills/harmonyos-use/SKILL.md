@@ -53,6 +53,7 @@ hmos flow run demo/login --input user=ann --from 4
 - 失败现场在报告的 `run_dir`：`failure-elements.json`、`failure.png`、`failure-hilog.txt`、`events.jsonl`。
 - `risk: side_effect` 的 flow 会产生外部影响，运行前要用户确认后才加 `--confirm`。
 - 写新 flow 后先 `hmos flow validate <file>`（离线，不需要设备）。
+- 录制：`hmos --owner X flow draft --reset` → 正常操作 → `flow draft --out draft.json` → 按「复查」提示补 `wait_for`、改坐标步 → `flow publish draft.json --as cat/slug`。
 
 ## 开发调试闭环（AI 改完代码后首选）
 
@@ -82,4 +83,6 @@ hmos deploy --project /path/to/app --bundle com.example.app
 | `hmos deploy ...` | `hm_dev_deploy` |
 | `hmos flow list` | `hm_flow_list` |
 | `hmos flow run ...` | `hm_flow_run` |
+| `hmos flow draft ...` | `hm_flow_draft` |
+| `hmos flow publish ...` | `hm_flow_publish` |
 | `hmos lease release` | `hm_release` |

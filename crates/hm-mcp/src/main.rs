@@ -1,8 +1,9 @@
 //! hm-mcp：stdio JSON-RPC MCP Server。
 //!
-//! 默认只暴露 10 个高频工具（progressive disclosure）：
+//! 默认暴露 12 个工具（progressive disclosure）：
 //! hm_status / hm_capabilities / hm_elements / hm_run_steps / hm_screenshot /
-//! hm_debug_logs / hm_dev_deploy / hm_flow_list / hm_flow_run / hm_release。
+//! hm_debug_logs / hm_dev_deploy / hm_flow_list / hm_flow_run / hm_flow_draft /
+//! hm_flow_publish / hm_release。
 //! 文本返回保持紧凑（省上下文 Token）。
 
 use hm_core::error::HmError;
@@ -76,6 +77,8 @@ fn call_tool(params: &Value, session: &Arc<Mutex<Session>>) -> Value {
         "hm_dev_deploy" => tool_dev_deploy(&args, session),
         "hm_flow_list" => tool_flow_list(&args),
         "hm_flow_run" => tool_flow_run(&args, session),
+        "hm_flow_draft" => tool_flow_draft(&args, session),
+        "hm_flow_publish" => tool_flow_publish(&args),
         "hm_release" => tool_release(&args),
         other => return tool_error(&format!("未知工具 {other}")),
     };
@@ -120,6 +123,7 @@ fn tool_run_steps(args: &Value, session: &Arc<Mutex<Session>>) -> Result<String,
     let report = run_batch(&mut sess, &dev, &steps, &|ms| {
         std::thread::sleep(std::time::Duration::from_millis(ms))
     });
+    hm_core::draft::DraftLog::record_if_active(&sess.owner, report.steps.iter().filter_map(|s| s.replay.as_ref()));
     if report.ok {
         Ok(report.compact())
     } else {
@@ -240,6 +244,9 @@ fn tool_flow_run(args: &Value, session: &Arc<Mutex<Session>>) -> Result<String, 
     let report = run_flow(&id, &f, &steps, &opts, &mut sess, &dev, &|ms| {
         std::thread::sleep(std::time::Duration::from_millis(ms))
     }, &run_dir, &mut |_| {})?;
+    if args.get("record_trail").and_then(Value::as_bool).unwrap_or(false) {
+        hm_core::draft::DraftLog::record_if_active(&sess.owner, &report.replays);
+    }
     if report.ok {
         Ok(report.compact())
     } else {
@@ -250,6 +257,51 @@ fn tool_flow_run(args: &Value, session: &Arc<Mutex<Session>>) -> Result<String, 
             String::new(),
         ))
     }
+}
+
+fn tool_flow_draft(args: &Value, session: &Arc<Mutex<Session>>) -> Result<String, HmError> {
+    use hm_core::draft::{DraftLog, ExportOptions};
+    let owner = session.lock().unwrap().owner.clone();
+    let flag = |k: &str| args.get(k).and_then(Value::as_bool).unwrap_or(false);
+    if flag("stop") {
+        DraftLog::stop(&owner)?;
+        return Ok("已停止录制并删除草稿。".into());
+    }
+    if flag("reset") {
+        DraftLog::start(&owner)?;
+        return Ok("已开始录制：之后 hm_run_steps 成功的步骤都会记下；再调用 hm_flow_draft（不带 reset）导出。".into());
+    }
+    let draft = DraftLog::active(&owner).ok_or_else(|| {
+        HmError::new(
+            hm_core::error::FailureKind::InvalidAction,
+            "当前没有在录制。",
+            "先调用 hm_flow_draft {reset:true}。",
+            String::new(),
+        )
+    })?;
+    let name = args.get("name").and_then(Value::as_str).unwrap_or("draft").to_string();
+    let (flow, warnings) = draft.to_flow(&ExportOptions { name, keep_text: flag("keep_text") })?;
+    let mut out = String::new();
+    for w in &warnings {
+        out.push_str(&format!("复查：{w}\n"));
+    }
+    out.push_str(&serde_json::to_string(&flow).map_err(HmError::from_json)?);
+    Ok(out)
+}
+
+fn tool_flow_publish(args: &Value) -> Result<String, HmError> {
+    use hm_core::flow::{parse_flow, FlowStore};
+    let id = args.get("as").and_then(Value::as_str).ok_or_else(|| {
+        HmError::invalid_action("缺少 as 参数（<category>/<slug>）。", "")
+    })?;
+    let flow = match args.get("flow") {
+        Some(Value::String(path)) => parse_flow(&std::fs::read_to_string(path).map_err(HmError::from_io)?)?,
+        Some(obj @ Value::Object(_)) => parse_flow(&obj.to_string())?,
+        _ => return Err(HmError::invalid_action("flow 需要是 JSON 对象或文件路径。", "")),
+    };
+    let overwrite = args.get("overwrite").and_then(Value::as_bool).unwrap_or(false);
+    let path = FlowStore::open()?.publish(&flow, id, overwrite)?;
+    Ok(format!("已发布 {id} → {}", path.display()))
 }
 
 fn tool_release(args: &Value) -> Result<String, HmError> {
@@ -303,9 +355,27 @@ fn tool_defs() -> Value {
                 "confirm":{"type":"boolean","description":"risk=side_effect 时必须为 true"},
                 "dry_run":{"type":"boolean"},
                 "timeout_scale":{"type":"number"},
-                "preflight":{"type":"boolean"}
+                "preflight":{"type":"boolean"},
+                "record_trail":{"type":"boolean","description":"把本次运行的步骤也录进草稿"}
             },
             "required":["flow"]
+        })),
+        obj("hm_flow_draft", "草稿录制：reset:true 开始/清空；之后 hm_run_steps 成功的步骤被记录；不带参数调用导出为 v1 flow JSON（附复查提示）", json!({
+            "type":"object",
+            "properties":{
+                "reset":{"type":"boolean"},"stop":{"type":"boolean"},
+                "name":{"type":"string"},
+                "keep_text":{"type":"boolean","description":"把录制时输入的原文写进 flow（默认改为 input 引用）"}
+            }
+        })),
+        obj("hm_flow_publish", "校验后把 flow 发布到仓库", json!({
+            "type":"object",
+            "properties":{
+                "flow":{"description":"flow JSON 对象或文件路径"},
+                "as":{"type":"string","description":"<category>/<slug>"},
+                "overwrite":{"type":"boolean"}
+            },
+            "required":["flow","as"]
         })),
         obj("hm_release", "释放设备租约", json!({"type":"object","properties":{}})),
     ])

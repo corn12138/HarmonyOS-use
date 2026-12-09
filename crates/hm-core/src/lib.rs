@@ -2,6 +2,7 @@ pub mod action;
 pub mod batch;
 pub mod deploy;
 pub mod device;
+pub mod draft;
 pub mod doctor;
 pub mod driver;
 pub mod error;
