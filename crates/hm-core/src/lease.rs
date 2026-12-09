@@ -5,7 +5,8 @@
 
 use crate::error::{FailureKind, HmError};
 use serde::{Deserialize, Serialize};
-use std::path::{Path, PathBuf};
+use std::path::PathBuf;
+use std::fs::{File, OpenOptions};
 use std::time::{SystemTime, UNIX_EPOCH};
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -18,7 +19,7 @@ pub struct Lease {
 
 impl Lease {
     pub fn remaining_ms(&self) -> i64 {
-        self.expires_at_ms as i64 - now_ms() as i64
+        i64::try_from(self.expires_at_ms.saturating_sub(now_ms())).unwrap_or(i64::MAX)
     }
 
     pub fn expired(&self) -> bool {
@@ -45,12 +46,9 @@ impl LeaseManager {
 
     /// 本工具的宿主机状态目录（HMOS_USE_HOME 或 ~/.hmos-use），不存在则创建。
     pub fn home_dir() -> Result<PathBuf, HmError> {
-        let dir = std::env::var("HMOS_USE_HOME")
-            .map(PathBuf::from)
-            .unwrap_or_else(|_| {
-                let home = std::env::var("HOME").unwrap_or_else(|_| ".".to_string());
-                Path::new(&home).join(".hmos-use")
-            });
+        let dir = std::env::var_os("HMOS_USE_HOME").map(PathBuf::from)
+            .or_else(|| std::env::home_dir().map(|home| home.join(".hmos-use")))
+            .ok_or_else(|| HmError::invalid_action("找不到用户主目录。", "设置 HMOS_USE_HOME 指定状态目录。"))?;
         std::fs::create_dir_all(&dir).map_err(HmError::from_io)?;
         Ok(dir)
     }
@@ -63,54 +61,108 @@ impl LeaseManager {
         self.dir.join(format!("lease-{safe}.json"))
     }
 
-    pub fn read(&self, target: &str) -> Option<Lease> {
-        let raw = std::fs::read_to_string(self.lease_path(target)).ok()?;
-        serde_json::from_str(&raw).ok()
+    // 锁文件不随租约 JSON 被替换，进程退出时内核自动解锁。
+    fn lock(&self) -> Result<File, HmError> {
+        let lock = OpenOptions::new()
+            .create(true)
+            .truncate(false)
+            .read(true)
+            .write(true)
+            .open(self.dir.join("leases.lock"))
+            .map_err(HmError::from_io)?;
+        lock.lock().map_err(HmError::from_io)?;
+        Ok(lock)
     }
 
-    /// 获取租约；活跃租约被他人持有时拒绝（LeaseHeld），过期租约直接回收。
-    pub fn acquire(
+    fn read_checked(&self, target: &str) -> Result<Option<Lease>, HmError> {
+        match std::fs::read(self.lease_path(target)) {
+            Ok(raw) => serde_json::from_slice(&raw).map(Some).map_err(HmError::from_json),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(None),
+            Err(e) => Err(HmError::from_io(e)),
+        }
+    }
+
+    pub fn read(&self, target: &str) -> Option<Lease> {
+        self.read_checked(target).ok().flatten()
+    }
+
+    fn check_owner(&self, target: &str, owner: &str) -> Result<Option<Lease>, HmError> {
+        let active = self.read_checked(target)?.filter(|lease| !lease.expired());
+        if let Some(other) = active.as_ref().filter(|lease| lease.owner != owner) {
+            return Err(HmError::lease_held(
+                &other.owner,
+                other.expires_at_ms.saturating_sub(now_ms()),
+            ));
+        }
+        Ok(active)
+    }
+
+    fn write(
         &self,
         target: &str,
         owner: &str,
         ttl_ms: u64,
+        previous: Option<&Lease>,
     ) -> Result<Lease, HmError> {
-        if let Some(existing) = self.read(target) {
-            if !existing.expired() && existing.owner != owner {
-                let remaining = existing.expires_at_ms.saturating_sub(now_ms());
-                return Err(HmError::lease_held(&existing.owner, remaining));
-            }
+        if ttl_ms == 0 {
+            return Err(HmError::invalid_action("租约时长必须大于零。", ""));
         }
         let now = now_ms();
         let lease = Lease {
-            owner: owner.to_string(),
-            target: target.to_string(),
-            acquired_at_ms: now,
-            expires_at_ms: now + ttl_ms,
+            owner: owner.into(),
+            target: target.into(),
+            acquired_at_ms: previous.map_or(now, |l| l.acquired_at_ms),
+            expires_at_ms: now.saturating_add(ttl_ms),
         };
-        let json = serde_json::to_string_pretty(&lease).map_err(HmError::from_json)?;
-        std::fs::write(self.lease_path(target), json).map_err(HmError::from_io)?;
+        let dest = self.lease_path(target);
+        let tmp = dest.with_extension("json.tmp");
+        std::fs::write(&tmp, serde_json::to_vec(&lease).map_err(HmError::from_json)?)
+            .map_err(HmError::from_io)?;
+        std::fs::rename(tmp, dest).map_err(HmError::from_io)?;
         Ok(lease)
     }
 
-    pub fn renew(&self, target: &str, owner: &str, ttl_ms: u64) -> Result<Lease, HmError> {
-        let lease = self
-            .read(target)
-            .ok_or_else(|| HmError::new(FailureKind::LeaseNotHeld, "当前没有持有租约。", "先执行 `hmos lease acquire --owner <name>`。", String::new()))?;
-        if lease.owner != owner {
-            return Err(HmError::lease_held(&lease.owner, lease.expires_at_ms.saturating_sub(now_ms())));
+    pub fn acquire(&self, target: &str, owner: &str, ttl_ms: u64) -> Result<Lease, HmError> {
+        let _lock = self.lock()?;
+        if target != "default" {
+            self.check_owner("default", owner)?; // 旧版 CLI 的默认设备租约仍可能有效。
         }
-        self.acquire(target, owner, ttl_ms)
+        let existing = self.check_owner(target, owner)?;
+        self.write(target, owner, ttl_ms, existing.as_ref())
+    }
+
+    /// 变更动作自动占用设备，保留持有方已申请的较长时长。
+    pub fn claim(&self, target: &str, owner: &str) -> Result<(), HmError> {
+        let _lock = self.lock()?;
+        if target != "default" {
+            self.check_owner("default", owner)?;
+        }
+        let existing = self.check_owner(target, owner)?;
+        let ttl =
+            300_000.max(existing.as_ref().map_or(0, |l| l.expires_at_ms.saturating_sub(now_ms())));
+        self.write(target, owner, ttl, existing.as_ref()).map(|_| ())
+    }
+
+    pub fn renew(&self, target: &str, owner: &str, ttl_ms: u64) -> Result<Lease, HmError> {
+        let _lock = self.lock()?;
+        let existing = self.check_owner(target, owner)?.ok_or_else(|| {
+            HmError::new(
+                FailureKind::LeaseNotHeld,
+                "当前没有持有租约。",
+                "先执行 hmos lease acquire。",
+                "",
+            )
+        })?;
+        self.write(target, owner, ttl_ms, Some(&existing))
     }
 
     pub fn release(&self, target: &str, owner: &str) -> Result<(), HmError> {
-        match self.read(target) {
-            Some(lease) if lease.owner == owner || lease.expired() => {
-                let _ = std::fs::remove_file(self.lease_path(target));
-                Ok(())
-            }
-            Some(lease) => Err(HmError::lease_held(&lease.owner, lease.expires_at_ms.saturating_sub(now_ms()))),
-            None => Ok(()),
+        let _lock = self.lock()?;
+        self.check_owner(target, owner)?;
+        match std::fs::remove_file(self.lease_path(target)) {
+            Ok(()) => Ok(()),
+            Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(()),
+            Err(e) => Err(HmError::from_io(e)),
         }
     }
 }
@@ -124,6 +176,27 @@ mod tests {
         let _ = std::fs::remove_dir_all(&dir);
         std::fs::create_dir_all(&dir).unwrap();
         LeaseManager { dir }
+    }
+
+    #[test]
+    fn concurrent_first_claims_have_one_winner() {
+        let dir = tempfile::tempdir().unwrap();
+        let mgr = LeaseManager { dir: dir.path().to_owned() };
+        let barrier = std::sync::Barrier::new(8);
+        let winners = std::thread::scope(|scope| {
+            let threads: Vec<_> = (0..8)
+                .map(|i| {
+                    let (mgr, barrier) = (&mgr, &barrier);
+                    scope.spawn(move || {
+                        barrier.wait();
+                        mgr.claim("device", &i.to_string()).is_ok()
+                    })
+                })
+                .collect();
+            threads.into_iter().map(|h| h.join().unwrap()).filter(|ok| *ok).count()
+        });
+        assert_eq!(winners, 1);
+        assert!(mgr.read("device").is_some());
     }
 
     #[test]

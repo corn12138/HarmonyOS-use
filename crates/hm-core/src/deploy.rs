@@ -4,6 +4,7 @@
 //! 构建/安装/启动/首屏/报错 的完整结论，失败自动附上日志与崩溃栈。
 
 use crate::error::{FailureKind, HmError};
+use crate::device::Device;
 use crate::hdc::Hdc;
 use crate::hilog;
 use serde::Serialize;
@@ -45,18 +46,36 @@ impl DeployReport {
 }
 
 /// 执行完整部署闭环。
-pub fn deploy(
+pub fn deploy<'a>(
     project_root: &Path,
     hdc: &Hdc,
     target: Option<&str>,
     bundle: &str,
-    ability: &str,
+    ability: impl Into<Option<&'a str>>,
     timeout_ms: u64,
 ) -> Result<DeployReport, HmError> {
+    deploy_project(project_root, hdc, target, DeployOptions { bundle, ability: ability.into(),
+        timeout_ms, hap: None }, &|| Ok(()))
+}
+
+pub struct DeployOptions<'a> {
+    pub bundle: &'a str,
+    pub ability: Option<&'a str>,
+    pub timeout_ms: u64,
+    pub hap: Option<&'a Path>,
+}
+
+pub fn deploy_project(project_root: &Path, hdc: &Hdc, target: Option<&str>, options: DeployOptions<'_>,
+                      guard: &dyn Fn() -> Result<(), HmError>) -> Result<DeployReport, HmError> {
+    let DeployOptions { bundle, ability, timeout_ms, hap } = options;
+    if bundle.trim().is_empty() {
+        return Err(HmError::invalid_action("需要调试应用的 bundleName。", "查看工程的 AppScope/app.json5。"));
+    }
+    guard()?;
     let mut steps: Vec<StepReport> = Vec::new();
 
     // 1. 构建
-    let hap = match build(project_root) {
+    let hap = match build(project_root, hap) {
         Ok(p) => {
             steps.push(StepReport {
                 step: "build".into(),
@@ -66,11 +85,7 @@ pub fn deploy(
             p
         }
         Err(e) => {
-            steps.push(StepReport {
-                step: "build".into(),
-                ok: false,
-                detail: e.detail.clone(),
-            });
+            steps.push(StepReport { step: "build".into(), ok: false, detail: e.detail.clone() });
             return Ok(DeployReport {
                 ok: false,
                 steps,
@@ -91,8 +106,17 @@ pub fn deploy(
     install_args.push("-r".to_string());
     install_args.push(hap.display().to_string());
     let install_refs: Vec<&str> = install_args.iter().map(String::as_str).collect();
-    match hdc.run(&install_refs) {
-        Ok(_) => steps.push(StepReport { step: "install".into(), ok: true, detail: hap.display().to_string() }),
+    guard()?;
+    match hdc.run(&install_refs).and_then(|output| {
+        if output.to_ascii_lowercase().contains("install bundle successfully") { Ok(()) }
+        else { Err(HmError::new(FailureKind::InstallFailed, "设备没有确认 HAP 安装成功。",
+            "检查设备授权、调试签名和 SDK 版本，再核实已安装应用。", output.trim())) }
+    }) {
+        Ok(_) => steps.push(StepReport {
+            step: "install".into(),
+            ok: true,
+            detail: hap.display().to_string(),
+        }),
         Err(e) => {
             steps.push(StepReport { step: "install".into(), ok: false, detail: e.detail.clone() });
             return Ok(DeployReport {
@@ -106,9 +130,17 @@ pub fn deploy(
     }
 
     // 3. 启动
-    let start_cmd = format!("aa start -b {bundle} -a {ability}");
-    match hdc.shell(target, &start_cmd) {
-        Ok(_) => steps.push(StepReport { step: "start".into(), ok: true, detail: start_cmd }),
+    let driver = crate::driver::UiDriver::new(hdc, target);
+    let entry = match ability {
+        Some(name) => Ok(name.to_owned()),
+        None => driver.main_ability(bundle),
+    };
+    match entry.and_then(|name| { guard()?; driver.launch(bundle, &name).map(|_| name) }) {
+        Ok(name) => steps.push(StepReport {
+            step: "start".into(),
+            ok: true,
+            detail: format!("{bundle}/{name}"),
+        }),
         Err(e) => {
             steps.push(StepReport { step: "start".into(), ok: false, detail: e.detail.clone() });
             return Ok(DeployReport {
@@ -121,13 +153,15 @@ pub fn deploy(
         }
     }
 
-    // 4. 等待首屏（读屏成功即视为首屏就绪）。
+    // 桌面和跳转前的旧页面也能读屏；只有目标包的布局可作启动凭据。
     let deadline = Instant::now() + Duration::from_millis(timeout_ms);
     let mut first_screen = None;
     loop {
-        if let Ok(els) = crate::driver::UiDriver::new(hdc, target).elements() {
-            first_screen = Some(els.len());
-            break;
+        if let Ok(layout) = driver.read_layout() {
+            if layout.bundle.as_deref() == Some(bundle) {
+                first_screen = Some(layout.elements.len());
+                break;
+            }
         }
         if Instant::now() >= deadline {
             break;
@@ -146,33 +180,44 @@ pub fn deploy(
     }
 
     let ok = first_screen.is_some();
-    Ok(DeployReport {
-        steps,
-        ok,
-        first_screen,
-        hap_path: Some(hap.display().to_string()),
-        logs,
-    })
+    Ok(DeployReport { steps, ok, first_screen, hap_path: Some(hap.display().to_string()), logs })
 }
 
 /// hvigorw 构建，返回 .hap 产物路径。
-fn build(root: &Path) -> Result<PathBuf, HmError> {
-    let hvigorw = root.join("hvigorw");
-    if !hvigorw.exists() {
+fn build(root: &Path, requested: Option<&Path>) -> Result<PathBuf, HmError> {
+    let mut command = if cfg!(windows) && root.join("hvigorw.bat").is_file() {
+        Command::new(root.join("hvigorw.bat").canonicalize().map_err(HmError::from_io)?)
+    } else if !cfg!(windows) && root.join("hvigorw").is_file() {
+        let mut wrapper = Command::new("sh");
+        wrapper.arg("./hvigorw");
+        wrapper
+    } else if root.join("build-profile.json5").is_file() {
+        let exe = if cfg!(windows) { "hvigorw.bat" } else { "hvigorw" };
+        // GUI 客户端启动的 MCP 常常没有交互式 shell 的 PATH。
+        let on_path = std::env::var_os("PATH").and_then(|p| std::env::split_paths(&p)
+            .map(|dir| dir.join(exe)).find(|p| p.is_file()));
+        let sdk_tool = std::env::var_os("DEVECO_SDK_HOME").map(PathBuf::from)
+            .and_then(|p| p.parent().map(|p| p.join("bin").join(exe))).filter(|p| p.is_file());
+        let mac_tool = std::env::home_dir().map(|p| p.join("Library/Huawei/command-line-tools/bin").join(exe))
+            .filter(|p| cfg!(target_os="macos") && p.is_file());
+        Command::new(on_path.or(sdk_tool).or(mac_tool).unwrap_or_else(|| PathBuf::from(exe)))
+    } else {
         return Err(HmError::new(
             FailureKind::BuildFailed,
-            "未找到 hvigorw 构建脚本（不在 HarmonyOS 工程根目录）。",
-            "在工程根目录执行，或传入 --project 指向含 hvigorw 的目录。",
+            "未找到 HarmonyOS 工程入口。",
+            "让 --project 指向含 hvigorw 或 build-profile.json5 的目录。",
             format!("已尝试：{}", root.display()),
         ));
-    }
-    let out = Command::new("sh")
-        .arg(&hvigorw)
-        .arg("assembleHap")
-        .arg("--no-daemon")
-        .current_dir(root)
-        .output()
-        .map_err(HmError::from_io)?;
+    };
+    let out =
+        command.arg("assembleHap").arg("--no-daemon").current_dir(root).output().map_err(|e| {
+            HmError::new(
+                FailureKind::BuildFailed,
+                "无法运行 hvigorw。",
+                "检查工程根目录，使用独立命令行工具时将其 bin 目录加入 PATH。",
+                e.to_string(),
+            )
+        })?;
     if !out.status.success() {
         let text = format!(
             "{}{}",
@@ -192,34 +237,38 @@ fn build(root: &Path) -> Result<PathBuf, HmError> {
             first_error,
         ));
     }
-    find_hap(&root.join("build"))
-        .or_else(|| find_hap(&root.join("entry/build")))
-        .ok_or_else(|| {
-            HmError::new(
-                FailureKind::BuildFailed,
-                "构建成功但未找到 .hap 产物。",
-                "检查 build-profile.json5 的产物目录后重试。",
-                format!("搜索根：{}", root.display()),
-            )
-        })
+    if let Some(path) = requested {
+        let path = root.join(path);
+        if path.is_file() && path.extension().is_some_and(|e| e == "hap") { return Ok(path); }
+        return Err(HmError::new(FailureKind::BuildFailed, "指定的 HAP 不存在。",
+            "传入相对工程根目录或绝对的 .hap 路径。", path.display().to_string()));
+    }
+    let mut candidates = Vec::new();
+    collect_haps(&root.join("build"), &mut candidates);
+    for entry in std::fs::read_dir(root).map_err(HmError::from_io)?.flatten() {
+        let module = entry.path();
+        if entry.file_type().is_ok_and(|t| t.is_dir()) && module.file_name().is_some_and(|n| n != "build" && n != "oh_modules") {
+            collect_haps(&module.join("build"), &mut candidates);
+        }
+    }
+    candidates.sort();
+    let signed = |p: &Path| p.file_stem().is_some_and(|n| n.to_string_lossy().ends_with("-signed"));
+    if candidates.iter().any(|p| signed(p)) { candidates.retain(|p| signed(p)); }
+    if candidates.len() == 1 { return Ok(candidates.remove(0)); }
+    let detail = candidates.iter().map(|p| p.display().to_string()).collect::<Vec<_>>().join("\n");
+    Err(HmError::new(FailureKind::BuildFailed, "构建完成，无法唯一确定待安装的 HAP。",
+        "确认签名产物，使用 --hap 或 MCP 的 hap 字段指定文件。", format!("工程 {}\n{detail}",root.display())))
 }
 
 /// 递归查找第一个 .hap 产物。
-fn find_hap(dir: &Path) -> Option<PathBuf> {
-    let entries = std::fs::read_dir(dir).ok()?;
-    let mut dirs = Vec::new();
+fn collect_haps(dir: &Path, result: &mut Vec<PathBuf>) {
+    let Ok(entries) = std::fs::read_dir(dir) else { return };
     for entry in entries.flatten() {
         let p = entry.path();
-        if p.is_dir() {
-            dirs.push(p);
-        } else if p.extension().map(|e| e == "hap").unwrap_or(false) {
-            return Some(p);
+        let Ok(ty) = entry.file_type() else { continue };
+        if ty.is_dir() { collect_haps(&p, result); }
+        else if ty.is_file() && p.extension().is_some_and(|e| e == "hap") {
+            result.push(p);
         }
     }
-    for d in dirs {
-        if let Some(found) = find_hap(&d) {
-            return Some(found);
-        }
-    }
-    None
 }

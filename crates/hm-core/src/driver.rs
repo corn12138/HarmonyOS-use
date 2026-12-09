@@ -26,30 +26,54 @@ impl<'a> UiDriver<'a> {
         self.hdc.shell(self.target.as_deref(), cmd)
     }
 
+    fn ui_input(&self, action: &str) -> Result<(), HmError> {
+        let out = self.sh(&format!("uitest uiInput {action}"))?;
+        let failed = out.lines().any(|line| {
+            let line = line.trim().to_ascii_lowercase();
+            ["error", "[error]", "usage:", "invalid ", "unknown ", "failed"]
+                .iter()
+                .any(|prefix| line.starts_with(prefix))
+        });
+        if failed {
+            // 部分系统在输入出错时返回 0，诊断也可能回显键入的文本。
+            return Err(HmError::outcome_unknown("uitest 返回输入错误，请先读屏核实。"));
+        }
+        Ok(())
+    }
+
     /// dumpLayout 并解析为紧凑元素列表。
     pub fn elements(&self) -> Result<Vec<Element>, HmError> {
         self.read_layout().map(|l| l.elements)
     }
 
+    pub fn app_info(&self, bundle: Option<&str>) -> Result<crate::apps::AppInfo, HmError> {
+        let foreground;
+        let name = match bundle {
+            Some(name) => name,
+            None => {
+                foreground = self.read_layout()?.bundle.ok_or_else(|| {
+                    HmError::invalid_action("界面没有返回前台包名。", "请显式传入 bundle。")
+                })?;
+                &foreground
+            }
+        };
+        crate::apps::info(self.hdc, self.target.as_deref(), name)
+    }
+
     /// dumpLayout 并解析为完整布局（含前台 bundle 与屏幕尺寸）。
     pub fn read_layout(&self) -> Result<Layout, HmError> {
-        let raw = self
-            .sh(&format!(
-                "uitest dumpLayout -p {REMOTE_DUMP_PATH} && cat {REMOTE_DUMP_PATH}"
-            ))
-            .map_err(|e| {
-                if matches!(
-                    e.kind,
-                    crate::error::FailureKind::HdcCmdFailed
-                        | crate::error::FailureKind::HdcMissing
-                ) {
-                    HmError::uitest_unavailable(e.detail)
-                } else {
-                    e
-                }
-            })?;
+        let raw = self.sh(&layout_command(REMOTE_DUMP_PATH)).map_err(|e| {
+            if matches!(
+                e.kind,
+                crate::error::FailureKind::HdcCmdFailed | crate::error::FailureKind::HdcMissing
+            ) {
+                HmError::uitest_unavailable(e.detail)
+            } else {
+                e
+            }
+        })?;
         let layout = uitest::parse_layout_full(&raw);
-        if layout.elements.is_empty() {
+        if layout.elements.is_empty() && layout.screen.is_none() && layout.bundle.is_none() {
             return Err(HmError::uitest_unavailable(
                 "dumpLayout 无可交互元素（设备可能锁屏或当前页面非 UI）",
             ));
@@ -59,37 +83,52 @@ impl<'a> UiDriver<'a> {
 
     /// 按坐标点击。
     pub fn click(&self, x: i32, y: i32) -> Result<(), HmError> {
-        self.sh(&format!("uitest uiInput click {x} {y}")).map(|_| ())
+        self.ui_input(&format!("click {x} {y}"))
     }
 
     /// 点击聚焦后向输入框注入文本（文本安全转义）。
     pub fn input_text(&self, x: i32, y: i32, text: &str) -> Result<(), HmError> {
-        self.click(x, y)?;
-        self.sh(&format!(
-            "uitest uiInput inputText {x} {y} {}",
-            shell_quote(text)
-        ))
-        .map(|_| ())
+        // inputText 本身会点击给定坐标取得焦点，再点一次可能把输入框内的光标移走。
+        self.ui_input(&format!("inputText {x} {y} {}", shell_quote(text)))
     }
 
     pub fn key_back(&self) -> Result<(), HmError> {
-        self.sh("uitest uiInput keyEvent Back").map(|_| ())
+        self.ui_input("keyEvent Back")
     }
 
     pub fn key_home(&self) -> Result<(), HmError> {
-        self.sh("uitest uiInput keyEvent Home").map(|_| ())
+        self.ui_input("keyEvent Home")
     }
 
     pub fn swipe(&self, x1: i32, y1: i32, x2: i32, y2: i32, speed: i32) -> Result<(), HmError> {
-        self.sh(&format!("uitest uiInput swipe {x1} {y1} {x2} {y2} {speed}"))
-            .map(|_| ())
+        self.ui_input(&format!("swipe {x1} {y1} {x2} {y2} {speed}"))
     }
 
     /// 截图并拉取到本地（默认不截图，仅树无法判断时按需调用）。
     pub fn screen_cap(&self, local_path: &str) -> Result<(), HmError> {
-        self.sh(&format!("uitest screenCap -p {REMOTE_CAP_PATH}"))?;
-        self.hdc
-            .file_recv(self.target.as_deref(), REMOTE_CAP_PATH, local_path)
+        let png = self.screenshot_png(crate::screenshot::ScreenshotOptions::default())?;
+        crate::screenshot::save(std::path::Path::new(local_path), &png)
+    }
+
+    pub fn screenshot_png(
+        &self,
+        options: crate::screenshot::ScreenshotOptions,
+    ) -> Result<Vec<u8>, HmError> {
+        options.validate()?;
+        let temp = tempfile::Builder::new()
+            .prefix("hmos-")
+            .suffix(".png")
+            .tempfile()
+            .map_err(HmError::from_io)?;
+        // 文件名由宿主机随机创建；并发截图及失败重试都不会读取上一次的图片。
+        let filename = temp.path().file_name().unwrap().to_string_lossy();
+        let remote = format!("/data/local/tmp/{filename}");
+        let received = self.sh(&format!("uitest screenCap -p {remote}")).and_then(|_| {
+            self.hdc.file_recv(self.target.as_deref(), &remote, &temp.path().to_string_lossy())
+        });
+        let _ = self.sh(&format!("rm -f {remote}"));
+        received?;
+        options.render(std::fs::read(temp.path()).map_err(HmError::from_io)?)
     }
 }
 
@@ -107,14 +146,12 @@ impl Device for UiDriver<'_> {
         UiDriver::click(self, x, y)
     }
     fn long_click(&self, x: i32, y: i32) -> Result<(), HmError> {
-        self.sh(&format!("uitest uiInput longClick {x} {y}")).map(|_| ())
+        self.ui_input(&format!("longClick {x} {y}"))
     }
     fn input_text(&self, at: Option<(i32, i32)>, text: &str) -> Result<(), HmError> {
         match at {
             Some((x, y)) => UiDriver::input_text(self, x, y, text),
-            None => self
-                .sh(&format!("uitest uiInput text {}", shell_quote(text)))
-                .map(|_| ()),
+            None => self.ui_input(&format!("text {}", shell_quote(text))),
         }
     }
     fn swipe(&self, from: (i32, i32), to: (i32, i32), speed: i32) -> Result<(), HmError> {
@@ -124,16 +161,49 @@ impl Device for UiDriver<'_> {
         match key {
             Key::Back => self.key_back(),
             Key::Home => self.key_home(),
+            Key::Enter => self.ui_input("keyEvent 2054"),
+            Key::Recents => self.ui_input("keyEvent 2210"),
         }
     }
+    fn stop(&self, bundle: &str) -> Result<(), HmError> {
+        let out = self.sh(&format!("aa force-stop {}", shell_quote(bundle)))?;
+        let status = out.trim().to_ascii_lowercase();
+        if status.contains("force stop process successfully") {
+            return Ok(());
+        }
+        if status.starts_with("error:") || status.contains("failed to force stop") {
+            return Err(HmError::new(
+                crate::FailureKind::StopFailed,
+                format!("系统拒绝停止 {bundle}。"),
+                "检查包名和系统进程限制。",
+                out.trim(),
+            ));
+        }
+        Err(HmError::outcome_unknown("aa 未确认停止结果。"))
+    }
+    fn main_ability(&self, bundle: &str) -> Result<String, HmError> {
+        crate::apps::info(self.hdc, self.target.as_deref(), bundle)?.ability.ok_or_else(|| {
+            HmError::new(
+                crate::FailureKind::StartFailed,
+                format!("{bundle} 没有可识别的启动入口。"),
+                "用 hmos app-info 检查入口，或显式指定 ability。",
+                "",
+            )
+        })
+    }
     fn launch(&self, bundle: &str, ability: &str) -> Result<(), HmError> {
-        let out = self.sh(&format!(
-            "aa start -a {} -b {}",
-            shell_quote(ability),
-            shell_quote(bundle)
-        ))?;
+        let out =
+            self.sh(&format!("aa start -a {} -b {}", shell_quote(ability), shell_quote(bundle)))?;
         // aa 失败时退出码仍可能为 0，只能看输出文案。
-        if out.to_ascii_lowercase().contains("error") || out.contains("失败") {
+        let status = out.trim().to_ascii_lowercase();
+        if status.contains("10106101") || status.contains("placed in the queue") {
+            return Err(HmError::outcome_unknown("启动请求已排队，请先核实前台应用。"));
+        }
+        if status.starts_with("error")
+            || status.contains("error:")
+            || status.contains("failed")
+            || out.contains("失败")
+        {
             return Err(HmError::new(
                 crate::error::FailureKind::StartFailed,
                 format!("启动 {bundle}/{ability} 失败。"),
@@ -141,11 +211,47 @@ impl Device for UiDriver<'_> {
                 out.trim().to_string(),
             ));
         }
-        Ok(())
+        if status.contains("start ability successfully") || out.contains("启动成功") {
+            Ok(())
+        } else {
+            Err(HmError::outcome_unknown("aa 未确认启动结果，请先核实前台应用。"))
+        }
     }
+}
+
+fn layout_command(prefix: &str) -> String {
+    // 真机会把保存提示写到 stdout。只回传本次 dump 的文件，避免并发读屏串用快照。
+    let template = shell_quote(&format!("{prefix}.XXXXXX"));
+    format!(
+        r#"layout=$(mktemp {template}) || exit 1
+trap 'rm -f "$layout"' 0
+uitest dumpLayout -p "$layout" >/dev/null && cat "$layout""#
+    )
 }
 
 /// 最小 shell 转义：单引号包裹，内部单引号拆开转义。
 pub fn shell_quote(s: &str) -> String {
     format!("'{}'", s.replace('\'', r"'\''"))
+}
+
+#[cfg(all(test, unix))]
+mod tests {
+    use super::*;
+    use std::process::Command;
+
+    #[test]
+    fn dump_returns_only_the_current_document() {
+        let prefix = std::env::temp_dir().join(format!("hmos dump {}", std::process::id()));
+        let dump = layout_command(prefix.to_str().unwrap());
+        let fake_uitest = r#"uitest() {
+            printf '%s\n' 'DumpLayout saved to:'"$3"
+            printf '%s' '{"attributes":{"text":"OK","bounds":"[0,0][10,20]"}}' > "$3"
+        }"#;
+        let output =
+            Command::new("sh").args(["-c", &format!("{fake_uitest}\n{dump}")]).output().unwrap();
+        assert!(output.status.success());
+        let layout = uitest::parse_layout_full(std::str::from_utf8(&output.stdout).unwrap());
+        assert_eq!(layout.elements[0].text, "OK");
+        assert_eq!(layout.screen, Some((10, 20)));
+    }
 }

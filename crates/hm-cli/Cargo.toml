@@ -2,6 +2,7 @@
 name = "hm-cli"
 version.workspace = true
 edition.workspace = true
+rust-version.workspace = true
 license.workspace = true
 
 [[bin]]
@@ -12,3 +13,6 @@ path = "src/main.rs"
 hm-core.workspace = true
 clap.workspace = true
 serde_json.workspace = true
+tempfile = "3"
+toml_edit = "0.22"
+serde_yaml_ng = "0.10"

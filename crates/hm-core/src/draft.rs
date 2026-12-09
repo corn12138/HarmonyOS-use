@@ -248,7 +248,7 @@ mod tests {
     fn caps_entries_and_counts_dropped() {
         let mut d = DraftLog::new("rec");
         let r = replay(json!({"kind":"back"}), None, None, None);
-        d.record(std::iter::repeat(&r).take(MAX_ENTRIES + 3));
+        d.record(std::iter::repeat_n(&r, MAX_ENTRIES + 3));
         assert_eq!(d.entries.len(), MAX_ENTRIES);
         assert_eq!(d.dropped, 3);
     }

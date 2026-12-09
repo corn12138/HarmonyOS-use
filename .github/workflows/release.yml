@@ -1,0 +1,80 @@
+name: Build and publish preview
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  build:
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { os: macos-15, target: aarch64-apple-darwin, platform: darwin-arm64 }
+          - { os: macos-15-intel, target: x86_64-apple-darwin, platform: darwin-x86_64 }
+          - { os: ubuntu-22.04, target: x86_64-unknown-linux-gnu, platform: linux-x86_64 }
+          - { os: windows-2025, target: x86_64-pc-windows-msvc, platform: windows-x86_64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - name: Select Rust and check tag
+        shell: bash
+        run: |
+          rustup update stable --no-self-update
+          rustup default stable
+          rustup component add clippy
+          rustc -vV
+          test "$(rustc -vV | sed -n 's/^host: //p')" = '${{ matrix.target }}'
+          if [[ "$GITHUB_REF_TYPE" = tag ]]; then
+            python -c 'import os,tomllib; v=tomllib.load(open("Cargo.toml","rb"))["workspace"]["package"]["version"]; assert os.environ["GITHUB_REF_NAME"]=="v"+v'
+          fi
+      - run: cargo fetch --locked
+      - run: cargo test --workspace --locked
+      - run: cargo clippy --workspace --all-targets --locked -- -D warnings
+      - run: cargo build --workspace --release --locked
+      - run: python scripts/package.py --target ${{ matrix.target }} --bin-dir target/release --out dist
+      - name: Test Unix installer, registrations and device loop
+        if: runner.os != 'Windows'
+        shell: bash
+        run: |
+          export HOME="$RUNNER_TEMP/hmos-install"
+          mkdir -p "$HOME"
+          sh install.sh --from-dir dist --client codex
+          sh install.sh --from-dir dist --client codex
+          python tests/setup_clients.py "$HOME/.local/bin"
+          python tests/offline_device.py "$HOME/.local/bin"
+      - name: Test Windows installer and MCP
+        if: runner.os == 'Windows'
+        shell: pwsh
+        run: |
+          ./install.ps1 -FromDir dist -InstallDir "$env:RUNNER_TEMP/hmos-install" -NoPath
+          python tests/setup_clients.py "$env:RUNNER_TEMP/hmos-install/current"
+      - uses: actions/upload-artifact@v4
+        with:
+          name: ${{ matrix.platform }}
+          path: dist/*
+          if-no-files-found: error
+  publish:
+    if: github.ref_type == 'tag'
+    needs: build
+    runs-on: ubuntu-24.04
+    permissions:
+      contents: write
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - name: Verify assets and publish
+        env:
+          GH_TOKEN: ${{ github.token }}
+        run: |
+          cd dist
+          test "$(find . -name '*.sha256' | wc -l)" -eq 4
+          sha256sum -c *.sha256
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "HarmonyOS-use $GITHUB_REF_NAME" --notes-file ../docs/releases/"$GITHUB_REF_NAME".md

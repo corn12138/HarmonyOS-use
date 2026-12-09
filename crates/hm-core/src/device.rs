@@ -7,6 +7,8 @@ use crate::uitest::Layout;
 pub enum Key {
     Back,
     Home,
+    Enter,
+    Recents,
 }
 
 pub trait Device {
@@ -18,6 +20,17 @@ pub trait Device {
     fn input_text(&self, at: Option<(i32, i32)>, text: &str) -> Result<(), HmError>;
     fn swipe(&self, from: (i32, i32), to: (i32, i32), speed: i32) -> Result<(), HmError>;
     fn key(&self, key: Key) -> Result<(), HmError>;
+    fn stop(&self, _bundle: &str) -> Result<(), HmError> {
+        Err(HmError::new(
+            crate::FailureKind::StopFailed,
+            "设备后端不支持停止应用。",
+            "检查 hmos capabilities。",
+            "",
+        ))
+    }
+    fn main_ability(&self, _bundle: &str) -> Result<String, HmError> {
+        Ok("EntryAbility".into())
+    }
     fn launch(&self, bundle: &str, ability: &str) -> Result<(), HmError>;
     /// 截图保存到本机路径。
     fn screenshot(&self, local: &std::path::Path) -> Result<(), HmError>;
@@ -62,6 +75,8 @@ pub mod fake {
             class: class.into(),
             text: text.into(),
             hint: String::new(),
+            description: String::new(),
+            identifier: String::new(),
             bounds,
             clickable: true,
             scrollable: false,
@@ -95,6 +110,9 @@ pub mod fake {
         }
         fn key(&self, key: Key) -> Result<(), HmError> {
             self.record(format!("key {key:?}"))
+        }
+        fn main_ability(&self, _bundle: &str) -> Result<String, HmError> {
+            Ok("AppAbility".into())
         }
         fn launch(&self, bundle: &str, ability: &str) -> Result<(), HmError> {
             self.record(format!("launch {bundle}/{ability}"))

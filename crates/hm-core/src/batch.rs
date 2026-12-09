@@ -16,6 +16,52 @@ use serde::Serialize;
 use serde_json::{json, Map, Value};
 use std::time::Instant;
 
+pub const MAX_SETTLE_MS: u64 = 10_000;
+
+#[derive(Debug, Clone, Copy)]
+pub struct BatchOptions {
+    pub observe: bool,
+    pub settle_ms: u64,
+}
+
+impl Default for BatchOptions {
+    fn default() -> Self {
+        Self { observe: true, settle_ms: 0 }
+    }
+}
+
+impl BatchOptions {
+    pub fn parse(input: &Value) -> Result<Self, HmError> {
+        let mut options = Self::default();
+        let Some(obj) = input.as_object().filter(|o| o.contains_key("steps")) else {
+            return Ok(options);
+        };
+        for key in obj.keys() {
+            if !matches!(key.as_str(), "steps" | "observe" | "settle_ms") {
+                return Err(HmError::invalid_action(format!("未知批次字段 {key}。"), ""));
+            }
+        }
+        if let Some(value) = obj.get("observe") {
+            options.observe = value
+                .as_bool()
+                .ok_or_else(|| HmError::invalid_action("observe 必须为布尔值。", ""))?;
+        }
+        if let Some(value) = obj.get("settle_ms") {
+            options.settle_ms =
+                value.as_u64().filter(|ms| *ms <= MAX_SETTLE_MS).ok_or_else(|| {
+                    HmError::invalid_action(
+                        format!("settle_ms 需为 0 至 {MAX_SETTLE_MS} 的整数。"),
+                        "",
+                    )
+                })?;
+        }
+        if !options.observe && options.settle_ms > 0 {
+            return Err(HmError::invalid_action("settle_ms 需要 observe=true。", ""));
+        }
+        Ok(options)
+    }
+}
+
 /// 一个成功步骤的可回放形式，供 flow draft 录制。
 #[derive(Debug, Clone, PartialEq)]
 pub struct Replay {
@@ -57,6 +103,10 @@ pub struct BatchReport {
     pub steps: Vec<StepReport>,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub observation: Option<Observation>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub settled: Option<bool>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation_error: Option<serde_json::Value>,
 }
 
 /// `sleep` 由调用方注入：真机传 thread::sleep，单测传空函数。
@@ -77,20 +127,30 @@ pub fn run_batch_opts(
     sleep: &dyn Fn(u64),
     observe: bool,
 ) -> BatchReport {
+    run_configured(sess, dev, steps, sleep, BatchOptions { observe, settle_ms: 0 })
+}
+
+pub fn run_configured(
+    sess: &mut Session,
+    dev: &dyn Device,
+    steps: &[Action],
+    sleep: &dyn Fn(u64),
+    options: BatchOptions,
+) -> BatchReport {
     let started = Instant::now();
     let baseline: Vec<Element> = sess.latest().map(|s| s.elements.clone()).unwrap_or_default();
     let mut reports = Vec::with_capacity(steps.len());
     let mut applied_actions = 0usize;
     let mut stopped_at = None;
-    let mut lease_checked = false;
 
     for (i, action) in steps.iter().enumerate() {
         let t0 = Instant::now();
-        let (res, replay) = if action.mutates() && !lease_checked {
-            lease_checked = true;
+        let (res, replay) = if action.mutates() {
             match sess.guard_lease() {
                 Ok(()) => exec(sess, dev, action, sleep),
-                Err(e) => (ActionResult::rejected(action.name(), e.headline.clone(), e.to_json()), None),
+                Err(e) => {
+                    (ActionResult::rejected(action.name(), e.headline.clone(), e.to_json()), None)
+                }
             }
         } else {
             exec(sess, dev, action, sleep)
@@ -128,7 +188,60 @@ pub fn run_batch_opts(
             None
         }
     });
-    let observation = if observe { sess.observe(dev, &baseline) } else { None };
+    // 发送动作后仅重读布局。动画或读屏失败不影响已完成步数。
+    let mut observation = None;
+    let mut observation_error = None;
+    let mut settled = None;
+    if options.observe {
+        let expected_app = steps
+            .iter()
+            .zip(&reports)
+            .rev()
+            .find(|(step, report)| {
+                report.outcome == Outcome::Applied
+                    && (step.mutates()
+                        || matches!(step, Action::WaitFor { expect, .. } if expect.app.is_some()))
+            })
+            .and_then(|(step, _)| match step {
+                Action::LaunchApp { app, .. } => Some(app.as_str()),
+                Action::WaitFor { expect, .. } => expect.app.as_deref(),
+                _ => None,
+            });
+        let deadline = Instant::now() + std::time::Duration::from_millis(options.settle_ms);
+        let mut previous = None;
+        for _ in 0..=(options.settle_ms / 80 + 1) {
+            match dev.layout() {
+                Ok(layout) => {
+                    let stable = previous.as_ref() == Some(&layout)
+                        && expected_app.is_none_or(|app| layout.bundle.as_deref() == Some(app));
+                    previous = Some(layout);
+                    if options.settle_ms == 0 {
+                        break;
+                    }
+                    settled = Some(stable);
+                    let remaining =
+                        deadline.saturating_duration_since(Instant::now()).as_millis() as u64;
+                    if stable || remaining == 0 {
+                        break;
+                    }
+                    sleep(remaining.min(80));
+                    if Instant::now() >= deadline {
+                        break;
+                    }
+                }
+                Err(e) => {
+                    observation_error = Some(e.to_json());
+                    if options.settle_ms > 0 {
+                        settled = Some(false);
+                    }
+                    break;
+                }
+            }
+        }
+        if let Some(layout) = previous {
+            observation = Some(sess.observe_layout(layout, &baseline));
+        }
+    }
     BatchReport {
         ok: stopped_at.is_none(),
         total: steps.len(),
@@ -140,10 +253,17 @@ pub fn run_batch_opts(
         elapsed_ms: started.elapsed().as_millis() as u64,
         steps: reports,
         observation,
+        settled,
+        observation_error,
     }
 }
 
-fn exec(sess: &Session, dev: &dyn Device, action: &Action, sleep: &dyn Fn(u64)) -> (ActionResult, Option<Replay>) {
+fn exec(
+    sess: &Session,
+    dev: &dyn Device,
+    action: &Action,
+    sleep: &dyn Fn(u64),
+) -> (ActionResult, Option<Replay>) {
     let name = action.name();
     let reject = |e: HmError| (ActionResult::rejected(name, e.headline.clone(), e.to_json()), None);
     let mut step = Map::new();
@@ -162,8 +282,20 @@ fn exec(sess: &Session, dev: &dyn Device, action: &Action, sleep: &dyn Fn(u64)) 
             fragile = replay_target(t, &r, &mut step, true);
             app = r.app();
             let p = r.point;
-            let sent = if matches!(action, Action::Tap(_)) { dev.click(p.0, p.1) } else { dev.long_click(p.0, p.1) };
-            sent.map(|_| format!("已{} {} @({},{})", if name == "tap" { "点击" } else { "长按" }, label_of(r.el.as_ref()), p.0, p.1))
+            let sent = if matches!(action, Action::Tap(_)) {
+                dev.click(p.0, p.1)
+            } else {
+                dev.long_click(p.0, p.1)
+            };
+            sent.map(|_| {
+                format!(
+                    "已{} {} @({},{})",
+                    if name == "tap" { "点击" } else { "长按" },
+                    label_of(r.el.as_ref()),
+                    p.0,
+                    p.1
+                )
+            })
         }
         Action::Type { text, target } => {
             let at = match target {
@@ -202,7 +334,10 @@ fn exec(sess: &Session, dev: &dyn Device, action: &Action, sleep: &dyn Fn(u64)) 
             step.insert("direction".into(), format!("{direction:?}").to_lowercase().into());
             let region = match target {
                 Some(Target::Point { .. }) => {
-                    return reject(HmError::invalid_action("scroll 的容器只能用 snapshot+element 或 label 指定。", ""))
+                    return reject(HmError::invalid_action(
+                        "scroll 的容器只能用 snapshot+element 或 label 指定。",
+                        "",
+                    ))
                 }
                 Some(t) => match resolve(sess, dev, t) {
                     Ok(r) => {
@@ -224,12 +359,27 @@ fn exec(sess: &Session, dev: &dyn Device, action: &Action, sleep: &dyn Fn(u64)) 
             dev.swipe(a, b, 2000).map(|_| format!("已滚动 {direction:?}").to_lowercase())
         }
         Action::Back => dev.key(Key::Back).map(|_| "已按返回键。".into()),
+        Action::Recents => dev.key(Key::Recents).map(|_| "已发送最近任务按键。".into()),
+        Action::StopApp { app: bundle } => {
+            step.insert("app".into(), bundle.clone().into());
+            dev.stop(bundle).map(|_| format!("已停止 {bundle}。"))
+        }
+        Action::Enter => dev.key(Key::Enter).map(|_| "已发送回车键。".into()),
         Action::Home => dev.key(Key::Home).map(|_| "已回到桌面。".into()),
         Action::LaunchApp { app: bundle, ability } => {
             step.insert("app".into(), bundle.clone().into());
-            step.insert("ability".into(), ability.clone().into());
+            let resolved = match ability {
+                Some(name) => {
+                    step.insert("ability".into(), name.clone().into());
+                    name.clone()
+                }
+                None => match dev.main_ability(bundle) {
+                    Ok(name) => name,
+                    Err(e) => return reject(e),
+                },
+            };
             app = Some(bundle.clone());
-            dev.launch(bundle, ability).map(|_| format!("已启动 {bundle}/{ability}。"))
+            dev.launch(bundle, &resolved).map(|_| format!("已启动 {bundle}/{resolved}。"))
         }
         Action::WaitFor { expect, timeout_ms, poll_ms } => {
             let res = wait_for(dev, expect, *timeout_ms, *poll_ms, sleep);
@@ -240,8 +390,14 @@ fn exec(sess: &Session, dev: &dyn Device, action: &Action, sleep: &dyn Fn(u64)) 
             if let Some(l) = &expect.label {
                 e.insert("label".into(), l.clone().into());
             }
+            if let Some(text) = &expect.text {
+                e.insert("text".into(), text.clone().into());
+            }
             if let Some(k) = &expect.element_kind {
                 e.insert("element_kind".into(), k.clone().into());
+            }
+            if expect.exact {
+                e.insert("exact".into(), true.into());
             }
             if expect.gone {
                 e.insert("gone".into(), true.into());
@@ -254,10 +410,19 @@ fn exec(sess: &Session, dev: &dyn Device, action: &Action, sleep: &dyn Fn(u64)) 
     };
 
     match sent {
-        Ok(headline) => (ActionResult::applied(name, headline, None), Some(Replay { step, typed, fragile, app })),
+        Ok(headline) => (
+            ActionResult::applied(name, headline, None),
+            Some(Replay { step, typed, fragile, app }),
+        ),
         // 命令已发出但报告失败：能确定没生效的（如 aa start 明确报错）算拒绝，其余一律未知。
-        Err(e) if matches!(e.kind, FailureKind::StartFailed) => reject(e),
-        Err(e) => (ActionResult::unknown(name, &HmError::outcome_unknown(format!("{}：{}", e.headline, e.detail))), None),
+        Err(e) if matches!(e.kind, FailureKind::StartFailed | FailureKind::StopFailed) => reject(e),
+        Err(e) => (
+            ActionResult::unknown(
+                name,
+                &HmError::outcome_unknown(format!("{}：{}", e.headline, e.detail)),
+            ),
+            None,
+        ),
     }
 }
 
@@ -278,8 +443,17 @@ impl Resolved {
 ///
 /// 快照 ID 离开本次会话就失效，所以按元素 ID 的定位必须改写成 label：只有在录制当下的界面里
 /// 按该 label（+组件类型）能唯一找回同一个元素时才用，否则退回屏幕比例坐标并标记。
-fn replay_target(t: &Target, r: &Resolved, step: &mut Map<String, Value>, allow_coords: bool) -> Option<&'static str> {
+fn replay_target(
+    t: &Target,
+    r: &Resolved,
+    step: &mut Map<String, Value>,
+    allow_coords: bool,
+) -> Option<&'static str> {
     match t {
+        Target::Kind(kind) => {
+            step.insert("element_kind".into(), kind.clone().into());
+            None
+        }
         Target::Label { label, kind } => {
             step.insert("label".into(), label.clone().into());
             if let Some(k) = kind {
@@ -296,11 +470,11 @@ fn replay_target(t: &Target, r: &Resolved, step: &mut Map<String, Value>, allow_
             let (Some(el), Some(fresh)) = (&r.el, &r.fresh) else {
                 return Some("元素无法转写为 label");
             };
-            let label = if !el.text.is_empty() { &el.text } else { &el.hint };
+            let label = el.label();
             if !label.is_empty() {
                 let found = resolve_label(&fresh.elements, label, Some(&el.class));
                 if found.is_ok_and(|f| f.bounds == el.bounds) {
-                    step.insert("label".into(), label.clone().into());
+                    step.insert("label".into(), label.into());
                     step.insert("element_kind".into(), el.class.clone().into());
                     return None;
                 }
@@ -330,18 +504,40 @@ fn resolve(sess: &Session, dev: &dyn Device, t: &Target) -> Result<Resolved, HmE
     match t {
         Target::Ref { snapshot, element } => {
             let snap = sess.get(snapshot).ok_or_else(|| HmError::snapshot_unknown(snapshot))?;
-            let el = snap
-                .elements
-                .iter()
-                .find(|e| &e.id == element)
-                .ok_or_else(|| HmError::element_missing(format!("快照 {snapshot} 中没有 {element}")))?;
+            let el = snap.elements.iter().find(|e| &e.id == element).ok_or_else(|| {
+                HmError::element_missing(format!("快照 {snapshot} 中没有 {element}"))
+            })?;
             let fresh = dev.layout()?;
-            let anchor = find_anchor(&fresh.elements, el)
-                .ok_or_else(|| {
-                    HmError::ui_drifted(format!("{element}@{snapshot} [{}] \"{}\" 已不在当前界面", el.class, el.text))
-                })?
-                .clone();
+            if snap.bundle != fresh.bundle {
+                return Err(HmError::ui_drifted("前台应用已切换"));
+            }
+            // 未变的树里索引仍有效；树变化时旧树、新树都必须能唯一标识同一个控件。
+            let anchor = if snap.elements == fresh.elements {
+                Some(el)
+            } else {
+                find_anchor(&snap.elements, el).and_then(|_| find_anchor(&fresh.elements, el))
+            }
+            .ok_or_else(|| {
+                HmError::ui_drifted(format!(
+                    "{element}@{snapshot} [{}] \"{}\" 已不在当前界面",
+                    el.class, el.text
+                ))
+            })?
+            .clone();
             Ok(Resolved { point: anchor.center(), el: Some(anchor), fresh: Some(fresh) })
+        }
+        Target::Kind(kind) => {
+            let fresh = dev.layout()?;
+            let mut candidates = fresh.elements.iter().filter(|e| e.class == *kind);
+            let first = candidates
+                .next()
+                .ok_or_else(|| HmError::element_missing(format!("当前界面没有 {kind} 控件")))?;
+            if candidates.next().is_some() {
+                return Err(HmError::ambiguous_element(format!(
+                    "当前有多个 {kind} 控件，请用 label 或快照中的元素 ID 定位。"
+                )));
+            }
+            Ok(Resolved { point: first.center(), el: Some(first.clone()), fresh: Some(fresh) })
         }
         Target::Label { label, kind } => {
             let fresh = dev.layout()?;
@@ -352,7 +548,11 @@ fn resolve(sess: &Session, dev: &dyn Device, t: &Target) -> Result<Resolved, HmE
                 }
                 Err(mut e) => {
                     if e.kind == FailureKind::ElementMissing {
-                        e.detail = format!("{}；当前可见：{}", e.detail, visible_labels(&fresh.elements, 15));
+                        e.detail = format!(
+                            "{}；当前可见：{}",
+                            e.detail,
+                            visible_labels(&fresh.elements, 15)
+                        );
                     }
                     Err(e)
                 }
@@ -370,7 +570,13 @@ fn resolve(sess: &Session, dev: &dyn Device, t: &Target) -> Result<Resolved, HmE
     }
 }
 
-fn wait_for(dev: &dyn Device, expect: &Expect, timeout_ms: u64, poll_ms: u64, sleep: &dyn Fn(u64)) -> ActionResult {
+fn wait_for(
+    dev: &dyn Device,
+    expect: &Expect,
+    timeout_ms: u64,
+    poll_ms: u64,
+    sleep: &dyn Fn(u64),
+) -> ActionResult {
     let start = Instant::now();
     // 次数上限保证注入空 sleep 的单测也会结束。
     let max_attempts = timeout_ms / poll_ms + 1;
@@ -389,7 +595,7 @@ fn wait_for(dev: &dyn Device, expect: &Expect, timeout_ms: u64, poll_ms: u64, sl
         if start.elapsed().as_millis() as u64 >= timeout_ms || attempt + 1 == max_attempts {
             break;
         }
-        sleep(poll_ms);
+        sleep(poll_ms.min(timeout_ms.saturating_sub(start.elapsed().as_millis() as u64)));
     }
     let detail = match &last {
         Some(l) => format!(
@@ -409,17 +615,31 @@ fn satisfied(l: &Layout, expect: &Expect) -> bool {
             return false;
         }
     }
-    if let Some(label) = &expect.label {
+    let matches_kind =
+        |e: &Element| expect.element_kind.as_deref().is_none_or(|kind| kind == e.class);
+    let present = if let Some(text) = &expect.text {
+        l.elements.iter().any(|e| matches_kind(e) && e.text == *text)
+    } else if let Some(label) = &expect.label {
         // 命中多个也算「出现」：wait_for 只关心存在性。
-        let present = match resolve_label(&l.elements, label, expect.element_kind.as_deref()) {
-            Ok(_) => true,
-            Err(e) => e.kind == FailureKind::AmbiguousElement,
-        };
-        if present == expect.gone {
-            return false;
+        if expect.exact {
+            l.elements.iter().any(|e| {
+                matches_kind(e)
+                    && [&e.text, &e.hint, &e.description, &e.identifier]
+                        .iter()
+                        .any(|v| v.trim() == label)
+            })
+        } else {
+            match resolve_label(&l.elements, label, expect.element_kind.as_deref()) {
+                Ok(_) => true,
+                Err(e) => e.kind == FailureKind::AmbiguousElement,
+            }
         }
-    }
-    true
+    } else if expect.element_kind.is_some() {
+        l.elements.iter().any(matches_kind)
+    } else {
+        return true;
+    };
+    present != expect.gone
 }
 
 fn screen_of(l: Layout) -> Result<(i32, i32), HmError> {
@@ -428,7 +648,10 @@ fn screen_of(l: Layout) -> Result<(i32, i32), HmError> {
 
 fn to_px(p: (f64, f64), screen: Option<(i32, i32)>) -> (i32, i32) {
     match screen {
-        Some((w, h)) => ((p.0 * w as f64).round() as i32, (p.1 * h as f64).round() as i32),
+        Some((w, h)) => (
+            ((p.0 * w as f64).round() as i32).min(w - 1),
+            ((p.1 * h as f64).round() as i32).min(h - 1),
+        ),
         None => (p.0.round() as i32, p.1.round() as i32),
     }
 }
@@ -448,7 +671,7 @@ fn scroll_gesture(b: (i32, i32, i32, i32), d: Direction) -> ((i32, i32), (i32, i
 
 fn label_of(el: Option<&Element>) -> String {
     match el {
-        Some(e) if !e.text.is_empty() => format!("[{}] \"{}\"", e.class, e.text),
+        Some(e) if !e.label().is_empty() => format!("[{}] \"{}\"", e.class, e.label()),
         Some(e) => format!("[{}]", e.class),
         None => "坐标".into(),
     }
@@ -465,11 +688,20 @@ impl BatchReport {
             )),
             Some(n) => {
                 let step = &self.steps[n - 1];
-                let code = step.error.as_ref().and_then(|e| e.get("error")).and_then(|v| v.as_str()).unwrap_or("failed");
-                out.push(format!("failed at step {n}/{} ({}): {code} — {}", self.total, step.action, step.headline));
+                let code = step
+                    .error
+                    .as_ref()
+                    .and_then(|e| e.get("error"))
+                    .and_then(|v| v.as_str())
+                    .unwrap_or("failed");
+                out.push(format!(
+                    "failed at step {n}/{} ({}): {code} — {}",
+                    self.total, step.action, step.headline
+                ));
                 if let Some(e) = &step.error {
                     for k in ["detail", "next_step"] {
-                        if let Some(v) = e.get(k).and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+                        if let Some(v) = e.get(k).and_then(|v| v.as_str()).filter(|v| !v.is_empty())
+                        {
                             out.push(format!("  {k}: {v}"));
                         }
                     }
@@ -482,6 +714,12 @@ impl BatchReport {
                     out.push(format!("resume: {h}"));
                 }
             }
+        }
+        if let Some(stable) = self.settled {
+            out.push(format!("settled={stable}"));
+        }
+        if let Some(error) = &self.observation_error {
+            out.push(format!("读屏失败：{}", error["headline"].as_str().unwrap_or("无法读取布局")));
         }
         if let Some(o) = &self.observation {
             out.push(format!(
@@ -525,6 +763,77 @@ mod tests {
     }
     fn settings() -> Layout {
         layout("com.settings", vec![el("e1", "Text", "蓝牙", (0, 0, 100, 100))])
+    }
+
+    #[test]
+    fn identical_buttons_after_app_switch_or_ambiguous_drift_are_rejected() {
+        let button = el("e1", "Button", "搜索", (0, 0, 100, 80));
+        let duplicate = el("e2", "Button", "搜索", (0, 100, 100, 180));
+        let initial = layout("video", vec![button.clone()]);
+        for changed in
+            [layout("other", vec![button.clone()]), layout("video", vec![button, duplicate])]
+        {
+            let mut s = session();
+            let snap = s.register(initial.clone());
+            let dev = FakeDevice::new(vec![changed]);
+            let steps = parse_steps(&json!({"type":"tap","snapshot":snap,"element":"e1"})).unwrap();
+            let report = run_batch(&mut s, &dev, &steps, &no_sleep);
+            assert_eq!(report.steps[0].outcome, Outcome::Rejected);
+            assert!(dev.sent.borrow().is_empty());
+        }
+    }
+
+    #[test]
+    fn observation_failure_preserves_confirmed_action() {
+        let dev = FakeDevice::new(vec![]);
+        let report = run_batch(&mut session(), &dev, &[Action::Home], &no_sleep);
+        assert_eq!((report.completed, report.applied_actions), (1, 1));
+        assert!(report.ok && report.observation_error.is_some());
+        assert_eq!(dev.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn stable_old_foreground_does_not_confirm_launch() {
+        let dev = FakeDevice::new(vec![home()]);
+        let steps = parse_steps(&json!({"type":"launch_app","app":"com.video"})).unwrap();
+        let opts = BatchOptions { observe: true, settle_ms: 160 };
+        let report = run_configured(&mut session(), &dev, &steps, &no_sleep, opts);
+        assert_eq!(report.settled, Some(false));
+        assert_eq!(report.applied_actions, 1);
+        assert_eq!(dev.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn exact_wait_distinguishes_a_title_from_a_trailer() {
+        let screen = layout("video", vec![el("e1", "Text", "诛仙预告", (0, 0, 100, 80))]);
+        let mut condition = Expect { label: Some("诛仙".into()), ..Default::default() };
+        assert!(satisfied(&screen, &condition));
+        condition.exact = true;
+        assert!(!satisfied(&screen, &condition));
+    }
+
+    #[test]
+    fn input_readback_ignores_a_matching_placeholder_and_requires_unique_typing_target() {
+        let mut empty = el("e1", "TextInput", "", (0, 0, 10, 10));
+        empty.hint = "诛仙".into();
+        let readback = Expect {
+            element_kind: Some("TextInput".into()),
+            text: Some("诛仙".into()),
+            ..Default::default()
+        };
+        let screen = layout("video", vec![empty.clone()]);
+        assert!(!satisfied(&screen, &readback));
+        let mut filled = empty.clone();
+        filled.id = "e2".into();
+        filled.text = "诛仙".into();
+        let screen = layout("video", vec![empty, filled]);
+        assert!(satisfied(&screen, &readback));
+        let dev = FakeDevice::new(vec![screen]);
+        let steps =
+            parse_steps(&json!({"type":"type","element_kind":"TextInput","text":"诛仙"})).unwrap();
+        let report = run_batch(&mut session(), &dev, &steps, &no_sleep);
+        assert_eq!(report.steps[0].error.as_ref().unwrap()["error"], "ambiguous_element");
+        assert!(dev.sent.borrow().is_empty());
     }
 
     #[test]

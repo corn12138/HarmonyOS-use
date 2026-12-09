@@ -303,7 +303,7 @@ impl FlowReport {
 
 /// 写 events.jsonl，同时回调给调用方（CLI 打到 stderr，MCP 忽略）。
 struct EventLog<'a> {
-    file: Option<std::fs::File>,
+    file: std::fs::File,
     start_ms: u64,
     on_event: &'a mut dyn FnMut(&Value),
 }
@@ -317,9 +317,7 @@ impl EventLog<'_> {
             m.insert("ts".into(), utc_iso(ts).into());
             m.insert("t_ms".into(), (ts.saturating_sub(self.start_ms)).into());
         }
-        if let Some(f) = &mut self.file {
-            let _ = writeln!(f, "{fields}");
-        }
+        let _ = writeln!(self.file, "{fields}");
         (self.on_event)(&fields);
     }
 }
@@ -344,7 +342,10 @@ pub fn run_flow(
     }
     if flow.risk == Risk::SideEffect && !opts.confirm {
         return Err(HmError::invalid_action(
-            format!("flow「{}」标记为 side_effect，运行需要 --confirm（MCP: confirm:true）", flow.name),
+            format!(
+                "flow「{}」标记为 side_effect，运行需要 --confirm（MCP: confirm:true）",
+                flow.name
+            ),
             "",
         ));
     }
@@ -353,7 +354,7 @@ pub fn run_flow(
     std::fs::create_dir_all(run_dir).map_err(HmError::from_io)?;
     let start_ms = now_ms();
     let mut log = EventLog {
-        file: std::fs::File::create(run_dir.join("events.jsonl")).ok(),
+        file: std::fs::File::create(run_dir.join("events.jsonl")).map_err(HmError::from_io)?,
         start_ms,
         on_event,
     };
@@ -382,7 +383,8 @@ pub fn run_flow(
         }
         log.emit("step_start", json!({"step": n, "action": step.describe()}));
         let t0 = now_ms();
-        let (outcome, headline, error, replay) = exec_step(step, opts, sess, dev, sleep, run_dir, &mut log);
+        let (outcome, headline, error, replay) =
+            exec_step(step, opts, sess, dev, sleep, run_dir, &mut log);
         if let Some(mut r) = replay {
             // flow 里引用 input 的 type 步，录进草稿时仍保持 input 引用。
             if let Some(name) = &step.input {
@@ -450,8 +452,13 @@ pub fn run_flow(
         },
         Some((n, outcome, headline, error)) => {
             capture_failure(dev, run_dir, opts);
-            let code = error.as_ref().and_then(|e| e.get("error")).and_then(Value::as_str).unwrap_or("failed");
-            let detail = error.as_ref().and_then(|e| e.get("detail")).and_then(Value::as_str).unwrap_or("");
+            let code = error
+                .as_ref()
+                .and_then(|e| e.get("error"))
+                .and_then(Value::as_str)
+                .unwrap_or("failed");
+            let detail =
+                error.as_ref().and_then(|e| e.get("detail")).and_then(Value::as_str).unwrap_or("");
             let unknown = outcome == Outcome::Unknown;
             let resume_hint = if unknown {
                 Some(format!(
@@ -463,7 +470,10 @@ pub fn run_flow(
             } else {
                 None
             };
-            let mut h = format!("step {n}/{total} ({}) failed: {code} — {headline}", steps[n - 1].describe());
+            let mut h = format!(
+                "step {n}/{total} ({}) failed: {code} — {headline}",
+                steps[n - 1].describe()
+            );
             if !detail.is_empty() {
                 h.push_str(&format!("\n  detail: {detail}"));
             }
@@ -565,13 +575,16 @@ fn capture_failure(dev: &dyn Device, run_dir: &Path, opts: &RunOptions) {
 
 /// 输入值替换为 `<input:name>`；其余可编辑框的内容一律 `<redacted>`。截图不做脱敏。
 fn redact(mut e: Element, inputs: &BTreeMap<String, String>) -> Element {
-    if e.text.is_empty() {
-        return e;
-    }
-    if let Some((name, _)) = inputs.iter().find(|(_, v)| !v.is_empty() && e.text.contains(v.as_str())) {
-        e.text = format!("<input:{name}>");
-    } else if ["TextInput", "TextArea", "Search", "TextField"].iter().any(|k| e.class.contains(k)) {
-        e.text = "<redacted>".into();
+    let editable =
+        ["TextInput", "TextArea", "Search", "TextField"].iter().any(|k| e.class.contains(k));
+    for field in [&mut e.text, &mut e.hint, &mut e.description, &mut e.identifier] {
+        if let Some((name, _)) =
+            inputs.iter().find(|(_, v)| !v.is_empty() && field.contains(v.as_str()))
+        {
+            *field = format!("<input:{name}>");
+        } else if editable && !field.is_empty() {
+            *field = "<redacted>".into();
+        }
     }
     e
 }
@@ -637,6 +650,9 @@ impl FlowStore {
             let Ok(rd) = std::fs::read_dir(&dir) else { continue };
             for ent in rd.flatten() {
                 let p = ent.path();
+                if ent.file_type().is_ok_and(|ty| ty.is_symlink()) {
+                    continue;
+                }
                 if p.is_dir() {
                     if !p.file_name().is_some_and(|n| n.to_string_lossy().starts_with('.')) {
                         stack.push(p);
@@ -648,7 +664,10 @@ impl FlowStore {
                 }
                 let Ok(rel) = p.strip_prefix(&self.dir) else { continue };
                 let id = rel.with_extension("").to_string_lossy().replace('\\', "/");
-                let entry = match std::fs::read_to_string(&p).map_err(HmError::from_io).and_then(|r| parse_flow(&r)) {
+                let entry = match std::fs::read_to_string(&p)
+                    .map_err(HmError::from_io)
+                    .and_then(|r| parse_flow(&r))
+                {
                     Ok(f) => FlowEntry {
                         invalid: validate(&f).err().map(|e| e.headline),
                         id,
@@ -669,8 +688,13 @@ impl FlowStore {
                     },
                 };
                 // 未写 category 时以所在目录为准，与 ID 的第一段一致。
-                let cat = entry.category.clone().or_else(|| entry.id.split_once('/').map(|(c, _)| c.to_string()));
-                if app.is_some_and(|a| entry.app.as_deref() != Some(a)) || category.is_some_and(|c| cat.as_deref() != Some(c)) {
+                let cat = entry
+                    .category
+                    .clone()
+                    .or_else(|| entry.id.split_once('/').map(|(c, _)| c.to_string()));
+                if app.is_some_and(|a| entry.app.as_deref() != Some(a))
+                    || category.is_some_and(|c| cat.as_deref() != Some(c))
+                {
                     continue;
                 }
                 out.push(entry);
@@ -683,7 +707,9 @@ impl FlowStore {
     /// 校验后写入仓库：`id` 为 `<category>/<slug>`，未写 category 时取 ID 的第一段。
     pub fn publish(&self, flow: &Flow, id: &str, overwrite: bool) -> Result<PathBuf, HmError> {
         let parts: Vec<&str> = id.split('/').collect();
-        let ok_part = |p: &str| !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_');
+        let ok_part = |p: &str| {
+            !p.is_empty() && p.chars().all(|c| c.is_ascii_alphanumeric() || c == '-' || c == '_')
+        };
         if parts.len() != 2 || !parts.iter().all(|p| ok_part(p)) {
             return Err(HmError::invalid_action(
                 format!("flow ID \"{id}\" 必须是 <category>/<slug>，只含字母、数字、-、_"),
@@ -706,19 +732,28 @@ impl FlowStore {
         }
         std::fs::create_dir_all(path.parent().unwrap_or(&self.dir)).map_err(HmError::from_io)?;
         let body = serde_json::to_vec_pretty(&flow).map_err(HmError::from_json)?;
-        std::fs::write(&path, body).map_err(HmError::from_io)?;
+        let mut staging = tempfile::NamedTempFile::new_in(path.parent().unwrap_or(&self.dir))
+            .map_err(HmError::from_io)?;
+        std::io::Write::write_all(&mut staging, &body).map_err(HmError::from_io)?;
+        if overwrite { staging.persist(&path) } else { staging.persist_noclobber(&path) }
+            .map_err(|e| HmError::from_io(e.error))?;
         Ok(path)
     }
 
     /// 本次运行的目录：~/.hmos-use/flow-runs/<flow>/<UTC 时间戳>。
     pub fn new_run_dir(flow_id: &str) -> Result<PathBuf, HmError> {
-        let safe = flow_id.replace(['/', '\\'], "__");
-        Ok(LeaseManager::home_dir()?.join("flow-runs").join(safe).join(run_id(now_ms())))
+        let parent = crate::flow_history::runs_dir(flow_id)?;
+        std::fs::create_dir_all(&parent).map_err(HmError::from_io)?;
+        Ok(tempfile::Builder::new()
+            .prefix(&format!("{}-", run_id(now_ms())))
+            .tempdir_in(parent)
+            .map_err(HmError::from_io)?
+            .keep())
     }
 }
 
 fn civil(days: i64) -> (i64, u32, u32) {
-    // Howard Hinnant 的 days_from_civil 逆算法。
+    // Howard Hinnant 的公有领域日期公式 https://howardhinnant.github.io/date_algorithms.html#civil_from_days
     let z = days + 719_468;
     let era = if z >= 0 { z } else { z - 146_096 } / 146_097;
     let doe = z - era * 146_097;
@@ -833,19 +868,37 @@ mod tests {
         let steps = validate(&f).unwrap();
         let dev = FakeDevice::new(vec![login_screen()]);
         let dir = tmp("ok");
-        let opts = RunOptions { inputs: [("user".into(), "ann".into())].into(), ..Default::default() };
-        let r = run_flow("demo/login", &f, &steps, &opts, &mut session(), &dev, &no_sleep, &dir, &mut |_| {}).unwrap();
+        let opts =
+            RunOptions { inputs: [("user".into(), "ann".into())].into(), ..Default::default() };
+        let r = run_flow(
+            "demo/login",
+            &f,
+            &steps,
+            &opts,
+            &mut session(),
+            &dev,
+            &no_sleep,
+            &dir,
+            &mut |_| {},
+        )
+        .unwrap();
         assert!(r.ok, "{}", r.compact());
         assert_eq!((r.executed, r.skipped, r.applied_actions), (5, 1, 3));
         let sent = dev.sent.borrow();
-        assert_eq!(sent.as_slice(), ["launch com.example/EntryAbility", "text Some((50, 25)) ann", "click 50 125"]);
+        assert_eq!(
+            sent.as_slice(),
+            ["launch com.example/AppAbility", "text Some((50, 25)) ann", "click 50 125"]
+        );
         let ev = events(&dir);
         let kinds: Vec<&str> = ev.iter().map(|e| e["event"].as_str().unwrap()).collect();
         assert_eq!(kinds.first(), Some(&"flow_start"));
         assert_eq!(kinds.last(), Some(&"flow_end"));
         assert!(kinds.contains(&"mark") && kinds.contains(&"step_skipped"));
         assert!(ev.iter().all(|e| e["ts_ms"].is_u64() && e["ts"].as_str().unwrap().ends_with('Z')));
-        assert!(!std::fs::read_to_string(dir.join("events.jsonl")).unwrap().contains("ann"), "事件里不得出现输入值");
+        assert!(
+            !std::fs::read_to_string(dir.join("events.jsonl")).unwrap().contains("ann"),
+            "事件里不得出现输入值"
+        );
     }
 
     #[test]

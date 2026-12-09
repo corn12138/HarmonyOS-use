@@ -1,0 +1,16 @@
+{
+  "version": 1,
+  "name": "在腾讯视频搜索诛仙",
+  "app": "com.tencent.videohm",
+  "description": "在输入框回读到完整片名后提交。结果页的剧集和动漫条目需要按当次界面核对。",
+  "risk": "navigation",
+  "steps": [
+    { "kind": "launch_app", "app": "com.tencent.videohm" },
+    { "kind": "wait_for", "expect": { "app": "com.tencent.videohm", "label": "搜索框", "exact": true }, "timeout_ms": 12000 },
+    { "kind": "tap", "label": "搜索框" },
+    { "kind": "wait_for", "expect": { "app": "com.tencent.videohm", "element_kind": "TextInput" } },
+    { "kind": "type", "element_kind": "TextInput", "text": "诛仙" },
+    { "kind": "wait_for", "expect": { "app": "com.tencent.videohm", "element_kind": "TextInput", "text": "诛仙" } },
+    { "kind": "enter" }
+  ]
+}

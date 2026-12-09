@@ -1,4 +1,5 @@
 pub mod action;
+pub mod apps;
 pub mod batch;
 pub mod deploy;
 pub mod device;
@@ -7,10 +8,12 @@ pub mod doctor;
 pub mod driver;
 pub mod error;
 pub mod flow;
+mod flow_history;
 pub mod hdc;
 pub mod hilog;
 pub mod lease;
 pub mod outcome;
+pub mod screenshot;
 pub mod session;
 pub mod uitest;
 

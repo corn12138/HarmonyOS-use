@@ -5,19 +5,24 @@ description: 用 HarmonyOS-use 驱动鸿蒙真机/模拟器：读屏、防呆点
 
 # HarmonyOS-use Agent Skill
 
-通过 `hmos` CLI（或 `hm-mcp` MCP 工具）操控鸿蒙设备。核心纪律：**先读屏、再动作；动作必须绑定快照 ID；结果不确定时绝不重放。**
+通过 `hmos` CLI 或 `hm-mcp` 操作鸿蒙设备。先读取当前界面，按快照 ID 或可复核的语义定位操作，遇到结果未知时重新读屏。用户要使用手机时，释放自己持有的租约，电脑端仍可运行离线回归。
+
+首次使用按[使用规范](../../docs/使用规范.md)准备 HDC、手机 USB 调试授权和客户端配置。预编译包与源码安装均可用 `hmos setup` 注册 MCP。调试开发中的应用还需准备项目 SDK、依赖和有效的调试签名。
 
 ## 标准工作流
 
 ```bash
 # 0. 环境体检（hdc 缺失/未授权/离线都会给出可复制的修复命令）
 hmos doctor
+hmos apps --filter tencent
+hmos app-info com.tencent.videohm
 
 # 1. 读屏：返回紧凑元素清单与快照 ID
 hmos elements
 # snapshot=s1
 # e3 [Button] "登录" @(540,950) clickable
 # e5 [TextInput] hint:请输入用户名 @(540,340) clickable
+hmos --json elements --since s1
 
 # 2. 点击 / 输入（引用元素 ID；界面漂移会被直接拒绝）
 hmos tap e3
@@ -35,8 +40,9 @@ hmos act '[{"type":"tap","label":"设置"},
   {"type":"tap","label":"蓝牙","element_kind":"Text"}]'
 ```
 
-- 定位三选一：`snapshot`+`element` / `label`(+`element_kind`) / `x`+`y`（0..1 为屏幕比例）。
-- 导航后用 `wait_for`（`app` 或 `label`，`gone:true` 等消失）代替固定等待。
+- 优先用快照中的 ID，或按文本、提示、无障碍描述与标识定位。对没有提示的输入框，可用 `element_kind:"TextInput"` 查找唯一可见控件。坐标对均在 0..1 时按屏幕比例解释。
+- 用 `launch_app` 时传包名即可。用 `wait_for` 配合 `expect.app` 检查目标应用已到前台。搜索时先输入，再用 `expect.text` 加 `element_kind` 核对输入框内容，随后发送 `enter`。实际结果从下一次读屏中读取。
+- 等待完整标签用 `exact:true`，等待控件消失用 `gone:true`。批次可传 `settle_ms` 以检查布局稳定性，报告中的 `observation_error` 只表示末尾读屏失败。
 - `ambiguous_element`：按返回的候选补 `element_kind` 或改用元素 ID。
 - 失败报告含 `resume:` 时只从提示的步号续跑，不要整批重放。
 - 全部动作与字段：`hmos capabilities`。
@@ -47,6 +53,7 @@ hmos act '[{"type":"tap","label":"设置"},
 hmos flow list                                   # 先看有没有现成的
 hmos flow run settings/bluetooth --timeout-scale 2
 hmos flow run demo/login --input user=ann --from 4
+hmos flow report demo/login
 ```
 
 - 失败报告给出 `resume:` 时，先 `hmos elements` 读屏，再按提示的 `--from N` 续跑；不要从头重跑。
@@ -67,7 +74,7 @@ hmos deploy --project /path/to/app --bundle com.example.app
 
 1. **先 `elements` 后 `tap`**：元素 ID 只在快照内有效；tap 前工具会重读屏校验锚点，界面漂移直接拒绝（`ui_drifted`），此时重新读屏拿新 ID，不要用旧 ID 重试。
 2. **`outcome: unknown` 禁止重放**：断线、超时返回 `retry_safe: false`，必须先读屏确认状态再决策。
-3. **并发用租约**：操作设备前 `hmos lease acquire --owner <agent-name>`；被拒（`lease_held`）时等待或联系持有方，不要抢占。
+3. **并发用租约** 不同 CLI 会话使用各自的 `--owner`。变更动作自动取得或续期租约。多台在线设备用 `--target` 或 `HMOS_TARGET` 指定，交还时显式 `lease release`。手机断线后先核实状态。
 4. **默认不截图**：元素树足够判断时不要截图；树无法判断时才 `hmos screenshot`。
 
 ## MCP 工具对照
@@ -75,13 +82,15 @@ hmos deploy --project /path/to/app --bundle com.example.app
 | CLI | MCP 工具 |
 | --- | --- |
 | `hmos doctor` | `hm_status` |
-| `hmos elements` | `hm_elements` |
+| `hmos apps` / `hmos app-info` | `hm_apps` / `hm_app_info` |
+| `hmos elements --since s1` | `hm_elements`（`since` 可选） |
 | `hmos capabilities` | `hm_capabilities` |
 | `hmos act '<json>'` | `hm_run_steps`（失败即停、绝不重放） |
-| `hmos screenshot` | `hm_screenshot` |
+| `hmos screenshot --max-width 640` | `hm_screenshot`（`save:false` 仅返回图片） |
 | `hmos logs` | `hm_debug_logs` |
 | `hmos deploy ...` | `hm_dev_deploy` |
 | `hmos flow list` | `hm_flow_list` |
+| `hmos flow info` / `report` / `update` | `hm_flow_info` / `hm_flow_report` / `hm_flow_update` |
 | `hmos flow run ...` | `hm_flow_run` |
 | `hmos flow draft ...` | `hm_flow_draft` |
 | `hmos flow publish ...` | `hm_flow_publish` |

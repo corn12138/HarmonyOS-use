@@ -1,11 +1,13 @@
 //! hmos CLI：doctor / elements / act / tap / text / key / capabilities / flow / screenshot / logs / deploy / lease。
 
+mod setup;
+
 use clap::{Parser, Subcommand};
 use hm_core::error::HmError;
 use hm_core::hdc::Hdc;
 use hm_core::lease::LeaseManager;
 use hm_core::action::{self, Action, Target};
-use hm_core::batch::run_batch;
+use hm_core::batch::{run_configured, BatchOptions};
 use hm_core::driver::UiDriver;
 use hm_core::session::Session;
 use std::process::ExitCode;
@@ -28,10 +30,38 @@ struct Cli {
 
 #[derive(Subcommand)]
 enum Cmd {
+    /// 为选定的 AI 客户端注册本机 MCP 服务。
+    Setup {
+        #[arg(value_enum)]
+        client: setup::Client,
+        /// 仅输出配置片段。
+        #[arg(long)]
+        print: bool,
+        /// 客户端配置文件路径，默认使用该客户端的用户级配置。
+        #[arg(long)]
+        config: Option<std::path::PathBuf>,
+    },
     /// 检测 hdc / 设备 / 授权 / uitest，输出可复制的修复命令。
     Doctor,
     /// 读屏并输出紧凑元素清单（快照按 owner 落盘，供后续 tap/act 引用）。
-    Elements,
+    Elements {
+        /// 只返回与这个快照相比有变动的行；快照过期时返回完整结果。
+        #[arg(long)]
+        since: Option<String>,
+    },
+    /// 查询已安装的应用包名。
+    Apps {
+        #[arg(long)]
+        filter: Option<String>,
+    },
+    /// 查询安装版本、入口模块和 Ability，省略包名时查询前台应用。
+    AppInfo { bundle: Option<String> },
+    /// 依次停止、启动、核对前台。若中途失败，报告保留已生效的步数。
+    Restart {
+        bundle: String,
+        #[arg(long)]
+        ability: Option<String>,
+    },
     /// 执行一个或一批动作：JSON 对象 / 数组 / {"steps":[...]}；传 `-` 从 stdin 读。
     Act { steps: String },
     /// 列出全部动作与字段（action_schema）。
@@ -40,10 +70,17 @@ enum Cmd {
     Tap { element_id: String },
     /// 向最近一次 elements 快照里的输入框注入文本。
     Text { element_id: String, text: String },
-    /// 系统按键：back / home。
+    /// 系统按键：back / home / enter / recents。
     Key { name: String },
     /// 按需截图到本地。
-    Screenshot { path: Option<String> },
+    Screenshot {
+        path: Option<String>,
+        #[arg(long)]
+        max_width: Option<u32>,
+        /// x,y,w,h，相对原图的比例。
+        #[arg(long, value_parser = parse_crop)]
+        crop: Option<[f64; 4]>,
+    },
     /// 聚合 hilog 错误与 faultlog 崩溃栈。
     Logs {
         #[arg(long, default_value_t = 30)]
@@ -54,10 +91,13 @@ enum Cmd {
         /// HarmonyOS 工程根目录（含 hvigorw）。
         #[arg(long)]
         project: String,
+        /// 多模块工程的签名 HAP 路径，相对工程根目录或绝对路径。
+        #[arg(long)]
+        hap: Option<std::path::PathBuf>,
         #[arg(long)]
         bundle: String,
-        #[arg(long, default_value = "EntryAbility")]
-        ability: String,
+        #[arg(long)]
+        ability: Option<String>,
         #[arg(long, default_value_t = 180_000)]
         timeout_ms: u64,
     },
@@ -84,6 +124,10 @@ enum FlowAction {
     },
     /// 查看 flow 元信息与步骤清单。
     Info { flow: String },
+    /// 从最近一次运行读取失败步骤、耗时和续跑状态。
+    Report { flow: String },
+    /// 快进已配置的 Git 仓库，普通本地目录重新索引。
+    Update,
     /// 离线校验 flow 文件，打印步骤计划。
     Validate { flow: String },
     /// 运行 flow；事件以 JSON 行输出到 stderr，并写入运行目录的 events.jsonl。
@@ -149,6 +193,15 @@ enum FlowAction {
     },
 }
 
+fn parse_crop(value: &str) -> Result<[f64; 4], String> {
+    value
+        .split(',')
+        .map(|n| n.trim().parse::<f64>().map_err(|e| e.to_string()))
+        .collect::<Result<Vec<_>, _>>()?
+        .try_into()
+        .map_err(|_| "crop 需要 x,y,w,h 四个数".into())
+}
+
 fn parse_kv(s: &str) -> Result<(String, String), String> {
     s.split_once('=')
         .map(|(k, v)| (k.to_string(), v.to_string()))
@@ -165,8 +218,8 @@ enum LeaseAction {
 }
 
 fn main() -> ExitCode {
-    let cli = Cli::parse();
-    match run(&cli) {
+    let mut cli = Cli::parse();
+    match run(&mut cli) {
         Ok(text) => {
             println!("{text}");
             ExitCode::SUCCESS
@@ -182,36 +235,81 @@ fn main() -> ExitCode {
     }
 }
 
-fn run(cli: &Cli) -> Result<String, HmError> {
+fn run(cli: &mut Cli) -> Result<String, HmError> {
+    cli.target = cli.target.take().or_else(|| std::env::var("HMOS_TARGET").ok());
+    let needs_target = match &cli.cmd {
+        Cmd::Doctor | Cmd::Capabilities | Cmd::Setup { .. } => false,
+        Cmd::Flow { action } => matches!(action, FlowAction::Run { dry_run: false, .. }),
+        Cmd::Lease { .. } => cli.target.is_none(),
+        _ => true,
+    };
+    if needs_target {
+        cli.target = Some(Hdc::detect()?.select_target(cli.target.as_deref())?);
+    }
     match &cli.cmd {
+        Cmd::Setup { client, print, config } => setup::configure(*client, *print, config.as_deref()),
         Cmd::Doctor => {
-            let report = hm_core::doctor::run(None);
+            let report = hm_core::doctor::run(cli.target.as_deref());
             if cli.json {
                 serde_json::to_string_pretty(&report).map_err(HmError::from_json)
             } else {
                 Ok(report.render())
             }
         }
-        Cmd::Elements => with_session(cli, |sess, dev| {
-            let id = sess.snapshot(dev)?;
-            let snap = sess.get(&id).ok_or_else(|| HmError::snapshot_unknown(&id))?;
-            Ok(format!("snapshot={id}\n{}", Session::compact(snap)))
+        Cmd::Elements { since } => with_session(cli, |sess, dev| {
+            let read = sess.read_since(dev, since.as_deref())?;
+            if cli.json {
+                serde_json::to_string(&read).map_err(HmError::from_json)
+            } else {
+                Ok(read.compact())
+            }
         }),
+        Cmd::Restart { bundle, ability } => run_steps(
+            cli,
+            &[
+                Action::StopApp { app: bundle.clone() },
+                Action::LaunchApp { app: bundle.clone(), ability: ability.clone() },
+                Action::WaitFor {
+                    expect: action::Expect { app: Some(bundle.clone()), ..Default::default() },
+                    timeout_ms: action::WAIT_DEFAULT_MS,
+                    poll_ms: 300,
+                },
+            ],
+        ),
+        Cmd::Apps { filter } => {
+            let names =
+                hm_core::apps::list(&Hdc::detect()?, cli.target.as_deref(), filter.as_deref())?;
+            if cli.json {
+                serde_json::to_string(&names).map_err(HmError::from_json)
+            } else {
+                Ok(names.join("\n"))
+            }
+        }
+        Cmd::AppInfo { bundle } => {
+            let hdc = Hdc::detect()?;
+            let info = UiDriver::new(&hdc, cli.target.as_deref()).app_info(bundle.as_deref())?;
+            if cli.json {
+                serde_json::to_string(&info).map_err(HmError::from_json)
+            } else {
+                Ok(info.compact())
+            }
+        }
         Cmd::Capabilities => {
-            let caps = serde_json::json!({ "action_schema": action::action_schema() });
+            let caps = action::capabilities();
             serde_json::to_string_pretty(&caps).map_err(HmError::from_json)
         }
         Cmd::Act { steps: input } => {
             let raw = if input == "-" {
                 let mut buf = String::new();
-                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).map_err(HmError::from_io)?;
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf)
+                    .map_err(HmError::from_io)?;
                 buf
             } else {
                 input.clone()
             };
             let v: serde_json::Value = serde_json::from_str(&raw).map_err(HmError::from_json)?;
             let steps = action::parse_steps(&v)?;
-            run_steps(cli, &steps)
+            run_steps_configured(cli, &steps, BatchOptions::parse(&v)?)
         }
         Cmd::Tap { element_id } => {
             let snapshot = latest_snapshot(cli)?;
@@ -226,20 +324,32 @@ fn run(cli: &Cli) -> Result<String, HmError> {
             let a = match name.as_str() {
                 "back" => Action::Back,
                 "home" => Action::Home,
+                "enter" => Action::Enter,
+                "recents" => Action::Recents,
                 other => {
-                    return Err(HmError::invalid_action(format!("未知按键 {other}，支持 back / home。"), ""))
+                    return Err(HmError::invalid_action(
+                        format!("未知按键 {other}，支持 back / home / enter / recents。"),
+                        "",
+                    ))
                 }
             };
             run_steps(cli, &[a])
         }
-        Cmd::Screenshot { path } => {
+        Cmd::Screenshot { path, max_width, crop } => {
             let hdc = Hdc::detect()?;
             let target = cli.target.clone();
-            let path = path
-                .clone()
-                .unwrap_or_else(|| format!("hmos-{}.png", now_ms()));
-            hm_core::driver::UiDriver::new(&hdc, target.as_deref()).screen_cap(&path)?;
-            Ok(format!("截图已保存：{path}"))
+            let options =
+                hm_core::screenshot::ScreenshotOptions { crop: *crop, max_width: *max_width };
+            let bytes = UiDriver::new(&hdc, target.as_deref()).screenshot_png(options)?;
+            let saved = match path {
+                Some(path) => {
+                    let path = std::path::Path::new(path);
+                    hm_core::screenshot::save(path, &bytes)?;
+                    path.to_owned()
+                }
+                None => hm_core::screenshot::save_new_in(std::path::Path::new("."), &bytes)?,
+            };
+            Ok(format!("截图已保存：{}", saved.display()))
         }
         Cmd::Logs { limit } => {
             let hdc = Hdc::detect()?;
@@ -249,16 +359,17 @@ fn run(cli: &Cli) -> Result<String, HmError> {
             }
             Ok(report.compact())
         }
-        Cmd::Deploy { project, bundle, ability, timeout_ms } => {
+        Cmd::Deploy { project, bundle, ability, timeout_ms, hap } => {
             let hdc = Hdc::detect()?;
-            let report = hm_core::deploy::deploy(
-                std::path::Path::new(project),
-                &hdc,
-                cli.target.as_deref(),
-                bundle,
-                ability,
-                *timeout_ms,
-            )?;
+            let session = Session::new(&cli.owner, cli.target.as_deref());
+            let options = hm_core::deploy::DeployOptions { bundle, ability: ability.as_deref(), timeout_ms:*timeout_ms, hap:hap.as_deref() };
+            let report = hm_core::deploy::deploy_project(std::path::Path::new(project), &hdc, cli.target.as_deref(),
+                options, &|| session.guard_lease())?;
+            if cli.json {
+                let data = serde_json::to_string_pretty(&report).map_err(HmError::from_json)?;
+                if !report.ok { println!("{data}"); std::process::exit(2) }
+                return Ok(data);
+            }
             if report.ok {
                 Ok(report.headline())
             } else {
@@ -322,6 +433,12 @@ fn run_flow_cmd(cli: &Cli, action: &FlowAction) -> Result<String, HmError> {
                 .collect::<Vec<_>>()
                 .join("\n"))
         }
+        FlowAction::Report { flow } => {
+            serde_json::to_string_pretty(&store.latest_report(flow)?).map_err(HmError::from_json)
+        }
+        FlowAction::Update => {
+            serde_json::to_string_pretty(&store.update()?).map_err(HmError::from_json)
+        }
         FlowAction::Info { flow } | FlowAction::Validate { flow } => {
             let (id, f) = store.load(flow)?;
             let steps = validate(&f)?;
@@ -330,7 +447,11 @@ fn run_flow_cmd(cli: &Cli, action: &FlowAction) -> Result<String, HmError> {
                 if !f.description.is_empty() {
                     out.push(f.description.clone());
                 }
-                out.push(format!("app={} risk={}", f.app.as_deref().unwrap_or("-"), f.risk.as_str()));
+                out.push(format!(
+                    "app={} risk={}",
+                    f.app.as_deref().unwrap_or("-"),
+                    f.risk.as_str()
+                ));
                 for (k, v) in &f.inputs {
                     out.push(format!("input {k}: {}", v.description));
                 }
@@ -361,7 +482,8 @@ fn run_flow_cmd(cli: &Cli, action: &FlowAction) -> Result<String, HmError> {
                     String::new(),
                 )
             })?;
-            let (flow, warnings) = draft.to_flow(&ExportOptions { name: name.clone(), keep_text: *keep_text })?;
+            let (flow, warnings) =
+                draft.to_flow(&ExportOptions { name: name.clone(), keep_text: *keep_text })?;
             let body = serde_json::to_string_pretty(&flow).map_err(HmError::from_json)?;
             for w in &warnings {
                 eprintln!("复查：{w}");
@@ -386,11 +508,25 @@ fn run_flow_cmd(cli: &Cli, action: &FlowAction) -> Result<String, HmError> {
             let path = store.publish(&f, id, *overwrite)?;
             Ok(format!("已发布 {id} → {}", path.display()))
         }
-        FlowAction::Run { flow, inputs, from, to, dry_run, confirm, timeout_scale, no_preflight, screenshot_each, record_trail } => {
+        FlowAction::Run {
+            flow,
+            inputs,
+            from,
+            to,
+            dry_run,
+            confirm,
+            timeout_scale,
+            no_preflight,
+            screenshot_each,
+            record_trail,
+        } => {
             let (id, f) = store.load(flow)?;
             let steps = validate(&f)?;
             if *dry_run {
-                return Ok(format!("dry-run {id}（不连接设备）\n{}", plan_text(&steps, *from, to.unwrap_or(steps.len()))));
+                return Ok(format!(
+                    "dry-run {id}（不连接设备）\n{}",
+                    plan_text(&steps, *from, to.unwrap_or(steps.len()))
+                ));
             }
             let opts = RunOptions {
                 from: *from,
@@ -404,9 +540,10 @@ fn run_flow_cmd(cli: &Cli, action: &FlowAction) -> Result<String, HmError> {
             let run_dir = FlowStore::new_run_dir(&id)?;
             let mut ok = true;
             let text = with_session(cli, |sess, dev| {
-                let report = run_flow(&id, &f, &steps, &opts, sess, dev, &sleep_ms, &run_dir, &mut |ev| {
-                    eprintln!("{ev}");
-                })?;
+                let report =
+                    run_flow(&id, &f, &steps, &opts, sess, dev, &sleep_ms, &run_dir, &mut |ev| {
+                        eprintln!("{ev}");
+                    })?;
                 ok = report.ok;
                 if *record_trail {
                     DraftLog::record_if_active(&cli.owner, &report.replays);
@@ -437,6 +574,7 @@ where
 {
     let hdc = Hdc::detect()?;
     let dev = UiDriver::new(&hdc, cli.target.as_deref());
+    let _lock = Session::lock_state(&cli.owner, cli.target.as_deref())?;
     let mut sess = Session::load(&cli.owner, cli.target.as_deref());
     let out = f(&mut sess, &dev);
     sess.save()?;
@@ -451,10 +589,21 @@ fn latest_snapshot(cli: &Cli) -> Result<String, HmError> {
 }
 
 fn run_steps(cli: &Cli, steps: &[Action]) -> Result<String, HmError> {
+    run_steps_configured(cli, steps, BatchOptions::default())
+}
+
+fn run_steps_configured(
+    cli: &Cli,
+    steps: &[Action],
+    options: BatchOptions,
+) -> Result<String, HmError> {
     let mut failed = false;
     let text = with_session(cli, |sess, dev| {
-        let report = run_batch(sess, dev, steps, &|ms| std::thread::sleep(std::time::Duration::from_millis(ms)));
-        hm_core::draft::DraftLog::record_if_active(&cli.owner, report.steps.iter().filter_map(|s| s.replay.as_ref()));
+        let report = run_configured(sess, dev, steps, &sleep_ms, options);
+        hm_core::draft::DraftLog::record_if_active(
+            &cli.owner,
+            report.steps.iter().filter_map(|s| s.replay.as_ref()),
+        );
         failed = !report.ok;
         if cli.json {
             serde_json::to_string_pretty(&report).map_err(HmError::from_json)
@@ -468,11 +617,4 @@ fn run_steps(cli: &Cli, steps: &[Action]) -> Result<String, HmError> {
         std::process::exit(2);
     }
     Ok(text)
-}
-
-fn now_ms() -> u64 {
-    std::time::SystemTime::now()
-        .duration_since(std::time::UNIX_EPOCH)
-        .map(|d| d.as_millis() as u64)
-        .unwrap_or(0)
 }

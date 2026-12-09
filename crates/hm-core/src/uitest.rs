@@ -6,6 +6,8 @@
 
 use serde::{Deserialize, Serialize};
 
+type Bounds = (i32, i32, i32, i32);
+
 /// 从布局中提取的元素（紧凑语义，省上下文 Token）。
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Element {
@@ -14,6 +16,10 @@ pub struct Element {
     pub class: String,
     pub text: String,
     pub hint: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub description: String,
+    #[serde(default, skip_serializing_if = "String::is_empty")]
+    pub identifier: String,
     /// 解析后的 bounds：(x1, y1, x2, y2)。
     pub bounds: (i32, i32, i32, i32),
     pub clickable: bool,
@@ -21,8 +27,16 @@ pub struct Element {
 }
 
 impl Element {
+    pub fn label(&self) -> &str {
+        [&self.text, &self.hint, &self.description, &self.identifier]
+            .into_iter()
+            .find(|s| !s.is_empty())
+            .map(String::as_str)
+            .unwrap_or("")
+    }
+
     pub fn center(&self) -> (i32, i32) {
-        ((self.bounds.0 + self.bounds.2) / 2, (self.bounds.1 + self.bounds.3) / 2)
+        (self.bounds.0.midpoint(self.bounds.2), self.bounds.1.midpoint(self.bounds.3))
     }
 
     /// 一行紧凑描述：`e3 [Button] "登录" @(540,950) clickable`。
@@ -31,6 +45,8 @@ impl Element {
             format!("\"{}\"", self.text)
         } else if !self.hint.is_empty() {
             format!("hint:{}", self.hint)
+        } else if !self.label().is_empty() {
+            format!("〈{}〉", self.label())
         } else {
             "—".to_string()
         };
@@ -41,11 +57,8 @@ impl Element {
         if self.scrollable {
             flags.push("scrollable");
         }
-        let flag_sfx = if flags.is_empty() {
-            String::new()
-        } else {
-            format!(" ({})", flags.join(","))
-        };
+        let flag_sfx =
+            if flags.is_empty() { String::new() } else { format!(" ({})", flags.join(",")) };
         let c = self.center();
         format!("{} [{}] {} @({},{}){}", self.id, self.class, label, c.0, c.1, flag_sfx)
     }
@@ -63,154 +76,114 @@ pub struct Layout {
 
 /// 解析完整布局：元素清单之外，额外取根节点的 bundleName 与屏幕尺寸。
 pub fn parse_layout_full(raw: &str) -> Layout {
-    let elements = parse_layout(raw);
-    let (bundle, screen) = root_meta(raw);
-    Layout { bundle, screen, elements }
-}
-
-fn root_meta(raw: &str) -> (Option<String>, Option<(i32, i32)>) {
-    let size = |b: &str| parse_bounds(b).map(|(x1, y1, x2, y2)| (x2 - x1, y2 - y1));
-    if let Ok(doc) = roxmltree::Document::parse(raw.trim()) {
-        let root = doc.root_element();
-        let bundle = doc
-            .descendants()
-            .find_map(|n| n.attribute("bundleName"))
-            .filter(|b| !b.is_empty())
-            .map(str::to_string);
-        return (bundle, root.attribute("bounds").and_then(size));
-    }
-    if let Ok(root) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
+    let mut layout = Layout::default();
+    let raw = raw.trim();
+    if raw.starts_with('<') {
+        if let Ok(doc) = roxmltree::Document::parse(raw) {
+            let root = doc.root_element();
+            let viewport = screen_bounds(root.attribute("bounds"), &mut layout);
+            walk_xml(root, viewport, &mut layout);
+        }
+    } else if let Ok(root) = serde_json::from_str::<serde_json::Value>(raw) {
         let attrs = root.get("attributes").unwrap_or(&root);
-        let mut bundle = None;
-        find_json_bundle(&root, &mut bundle);
-        return (bundle, size(&json_attr(attrs, &["bounds"])));
+        let viewport = screen_bounds(attrs["bounds"].as_str(), &mut layout);
+        walk_json(&root, viewport, &mut layout);
     }
-    (None, None)
+    layout
 }
 
-fn find_json_bundle(node: &serde_json::Value, out: &mut Option<String>) {
-    if out.is_some() {
-        return;
-    }
-    let attrs = node.get("attributes").unwrap_or(node);
-    let b = json_attr(attrs, &["bundleName"]);
-    if !b.is_empty() {
-        *out = Some(b);
-        return;
-    }
-    if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
-        for c in children {
-            find_json_bundle(c, out);
-        }
-    }
-}
-
-/// 解析 dumpLayout 输出：先按 XML 解析，失败再按 JSON 布局树解析。
 pub fn parse_layout(raw: &str) -> Vec<Element> {
-    if let Some(els) = parse_xml_layout(raw) {
-        return els;
+    parse_layout_full(raw).elements
+}
+
+fn screen_bounds(raw: Option<&str>, layout: &mut Layout) -> Option<Bounds> {
+    let (x1, y1, x2, y2) = parse_bounds(raw?)?;
+    let (width, height) = (x2.checked_sub(x1)?, y2.checked_sub(y1)?);
+    if width <= 0 || height <= 0 {
+        return None;
     }
-    if let Some(els) = parse_json_layout(raw) {
-        return els;
+    layout.screen = Some((width, height));
+    Some((x1, y1, x2, y2))
+}
+
+fn walk_xml(node: roxmltree::Node, viewport: Option<Bounds>, layout: &mut Layout) {
+    if !node.is_element() || node.attribute("visible") == Some("false") {
+        return;
     }
-    Vec::new()
-}
-
-fn parse_xml_layout(raw: &str) -> Option<Vec<Element>> {
-    let doc = roxmltree::Document::parse(raw.trim()).ok()?;
-    let mut out = Vec::new();
-    let mut seq = 0usize;
-    for node in doc.descendants() {
-        if !node.is_element() {
-            continue;
-        }
-        let get = |names: &[&str]| -> String {
-            names
-                .iter()
-                .find_map(|n| node.attribute(*n))
-                .unwrap_or("")
-                .to_string()
-        };
-        let bounds_raw = get(&["bounds"]);
-        let Some(bounds) = parse_bounds(&bounds_raw) else {
-            continue;
-        };
-        let text = get(&["text"]);
-        let hint = get(&["hint", "placeholder"]);
-        let clickable = get(&["clickable"]) == "true";
-        let scrollable = get(&["scrollable"]) == "true";
-        if !keep(&text, &hint, clickable, scrollable) {
-            continue;
-        }
-        seq += 1;
-        let mut class = get(&["type", "class"]);
-        if class.is_empty() {
-            class = node.tag_name().name().to_string();
-        }
-        out.push(Element {
-            id: format!("e{seq}"),
-            class,
-            text,
-            hint,
-            bounds,
-            clickable,
-            scrollable,
-        });
+    read_node(|key| node.attribute(key), node.tag_name().name(), viewport, layout);
+    for child in node.children().filter(|c| c.is_element()) {
+        walk_xml(child, viewport, layout);
     }
-    Some(out)
 }
 
-fn keep(text: &str, hint: &str, clickable: bool, scrollable: bool) -> bool {
-    !text.trim().is_empty() || !hint.trim().is_empty() || clickable || scrollable
-}
-
-fn parse_json_layout(raw: &str) -> Option<Vec<Element>> {
-    let root: serde_json::Value = serde_json::from_str(raw.trim()).ok()?;
-    let mut out = Vec::new();
-    let mut seq = 0usize;
-    walk_json(&root, &mut seq, &mut out);
-    Some(out)
-}
-
-fn walk_json(node: &serde_json::Value, seq: &mut usize, out: &mut Vec<Element>) {
+fn walk_json(node: &serde_json::Value, viewport: Option<Bounds>, layout: &mut Layout) {
     let attrs = node.get("attributes").unwrap_or(node);
-    let bounds_raw = json_attr(attrs, &["bounds"]);
-    if let Some(bounds) = parse_bounds(&bounds_raw) {
-        let text = json_attr(attrs, &["text"]);
-        let hint = json_attr(attrs, &["hint", "placeholder"]);
-        let clickable = json_attr(attrs, &["clickable"]) == "true";
-        let scrollable = json_attr(attrs, &["scrollable"]) == "true";
-        if keep(&text, &hint, clickable, scrollable) {
-            *seq += 1;
-            let mut class = json_attr(attrs, &["type", "class"]);
-            if class.is_empty() {
-                class = "Node".to_string();
-            }
-            out.push(Element {
-                id: format!("e{seq}"),
-                class,
-                text,
-                hint,
-                bounds,
-                clickable,
-                scrollable,
-            });
-        }
+    let get = |key: &str| match attrs.get(key)? {
+        serde_json::Value::String(s) => Some(s.as_str()),
+        serde_json::Value::Bool(true) => Some("true"),
+        serde_json::Value::Bool(false) => Some("false"),
+        _ => None,
+    };
+    if get("visible") == Some("false") {
+        return;
     }
-    if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
+    read_node(get, "Node", viewport, layout);
+    if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
         for child in children {
-            walk_json(child, seq, out);
+            walk_json(child, viewport, layout);
         }
     }
 }
 
-fn json_attr(attrs: &serde_json::Value, names: &[&str]) -> String {
-    for n in names {
-        if let Some(v) = attrs.get(*n).and_then(|v| v.as_str()) {
-            return v.to_string();
-        }
+fn read_node<'a>(
+    get: impl Fn(&str) -> Option<&'a str>,
+    default_class: &str,
+    viewport: Option<Bounds>,
+    layout: &mut Layout,
+) {
+    let attr = |names: &[&str]| {
+        names.iter().find_map(|k| get(k).filter(|s| !s.trim().is_empty())).unwrap_or("")
+    };
+    if layout.bundle.is_none() {
+        layout.bundle = get("bundleName").filter(|s| !s.is_empty()).map(str::to_owned);
     }
-    String::new()
+    let Some(mut bounds) = get("bounds").and_then(parse_bounds) else { return };
+    if let Some((left, top, right, bottom)) = viewport {
+        bounds = (bounds.0.max(left), bounds.1.max(top), bounds.2.min(right), bounds.3.min(bottom));
+    }
+    if bounds.0 >= bounds.2 || bounds.1 >= bounds.3 {
+        return;
+    }
+    let text = attr(&["text"]);
+    let hint = attr(&["hint", "placeholder"]);
+    // 自绘搜索框常把名字放在无障碍描述里，可点击节点也可能只提供组件标识。
+    let description = attr(&["description", "accessibilityText"]);
+    let identifier = attr(&["id", "key"]);
+    let clickable = get("clickable") == Some("true");
+    let scrollable = get("scrollable") == Some("true");
+    let class = attr(&["type", "class"]);
+    let class = if class.is_empty() { default_class } else { class };
+    let editable = matches!(class, "TextInput" | "TextArea" | "Search");
+    if text.is_empty()
+        && hint.is_empty()
+        && description.is_empty()
+        && !clickable
+        && !scrollable
+        && !editable
+    {
+        return;
+    }
+    layout.elements.push(Element {
+        id: format!("e{}", layout.elements.len() + 1),
+        class: class.into(),
+        text: text.into(),
+        hint: hint.into(),
+        description: description.into(),
+        identifier: identifier.into(),
+        bounds,
+        clickable,
+        scrollable,
+    });
 }
 
 /// 解析 "[x1,y1][x2,y2]" 或 "x1,y1,x2,y2" 形式的 bounds。
@@ -258,6 +231,38 @@ mod tests {
         assert_eq!(els[0].center(), (540, 950));
         assert!(els[0].clickable);
         assert_eq!(els[1].hint, "请输入用户名");
+    }
+
+    #[test]
+    fn accessible_names_survive_and_hidden_subtrees_are_removed() {
+        let xml = r#"<root bounds="[0,0][100,200]">
+            <node type="Custom" accessibilityText="搜索框" key="search" bounds="[2,4][12,14]" clickable="true"/>
+            <node visible="false"><node text="不可见" bounds="[2,4][12,14]"/></node>
+            <node text="无面积" bounds="[2,4][2,14]"/>
+        </root>"#;
+        let json = r#"{"bounds":"[0,0][100,200]","children":[
+            {"type":"Custom","description":"搜索框","id":"search","bounds":"[2,4][12,14]","clickable":true},
+            {"visible":false,"children":[{"text":"不可见","bounds":"[2,4][12,14]"}]},
+            {"text":"无面积","bounds":"[2,4][2,14]"}]}"#;
+        let l = parse_layout_full(xml);
+        assert_eq!(l, parse_layout_full(json));
+        assert_eq!(l.elements.len(), 1);
+        assert_eq!(l.elements[0].label(), "搜索框");
+        assert_eq!(l.elements[0].identifier, "search");
+        assert!(l.elements[0].clickable);
+    }
+
+    #[test]
+    fn empty_input_is_visible_and_offscreen_duplicates_cannot_capture_a_tap() {
+        let layout = parse_layout_full(
+            r#"<root bounds="[0,0][100,200]">
+            <TextInput bounds="[-50,10][30,20]"/>
+            <TextInput bounds="[2,201][12,214]"/>
+        </root>"#,
+        );
+        assert_eq!(layout.elements.len(), 1);
+        assert_eq!(layout.elements[0].class, "TextInput");
+        assert_eq!(layout.elements[0].center(), (15, 15));
     }
 
     #[test]

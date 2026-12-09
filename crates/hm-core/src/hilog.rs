@@ -25,7 +25,7 @@ impl LogReport {
             s.push_str("hilog：未发现错误级日志。\n");
         } else {
             s.push_str(&format!("hilog 错误 {} 条（最近在前）：\n", self.errors.len()));
-            for e in self.errors.iter().rev().take(20) {
+            for e in self.errors.iter().take(20) {
                 s.push_str("  ");
                 s.push_str(e);
                 s.push('\n');
@@ -48,39 +48,59 @@ pub fn collect(hdc: &Hdc, target: Option<&str>, errors_limit: usize) -> Result<L
     let hilog_raw = hdc.shell(target, "hilog -x")?;
     let errors: Vec<String> = hilog_raw
         .lines()
-        .filter(|l| is_error_line(l))
-        .map(str::to_string)
-        .collect::<Vec<_>>()
-        .into_iter()
         .rev()
+        .filter(|l| is_error_line(l))
         .take(errors_limit)
+        .map(str::to_string)
         .collect();
 
     // faultlog：列出并读取最近一个崩溃栈。
     let mut fault_files = Vec::new();
     let mut fault_stack = Vec::new();
-    if let Ok(ls) = hdc.shell(target, "ls -t /data/log/faultlog/temp") {
-        let names: Vec<&str> = ls.lines().map(str::trim).filter(|l| !l.is_empty()).collect();
+    if let Ok(ls) = hdc.shell(target, "ls -1t /data/log/faultlog/temp 2>/dev/null") {
+        let names: Vec<&str> = ls
+            .lines()
+            .map(str::trim)
+            .filter(|l| !l.is_empty() && !l.contains('/') && *l != "." && *l != "..")
+            .collect();
         fault_files = names.iter().take(5).map(|s| s.to_string()).collect();
         if let Some(latest) = names.first() {
             if let Ok(stack) = hdc.shell(
                 target,
-                &format!("head -c 8000 /data/log/faultlog/temp/{latest}"),
+                &format!(
+                    "head -c 8000 {}",
+                    crate::driver::shell_quote(&format!("/data/log/faultlog/temp/{latest}"))
+                ),
             ) {
                 fault_stack = stack.lines().map(str::to_string).collect();
             }
         }
     }
 
-    Ok(LogReport {
-        errors,
-        fault_files,
-        fault_stack,
-    })
+    Ok(LogReport { errors, fault_files, fault_stack })
 }
 
 fn is_error_line(line: &str) -> bool {
     // hilog 行级判定：错误级别标记或常见错误关键词。
     let lower = line.to_ascii_lowercase();
-    lower.contains(" F ") || lower.contains(" E ") || lower.contains("fatal") || lower.contains("panic")
+    line.split_whitespace().take(7).any(|field| matches!(field, "F" | "E"))
+        || ["error", "fatal", "panic"].iter().any(|word| lower.contains(word))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn hilog_severity_is_case_sensitive_and_most_recent_comes_first() {
+        assert!(is_error_line("12-08 10:04:00.000 120 121 E A01/App: failed"));
+        assert!(!is_error_line("12-08 10:04:00.000 120 121 I A01/App: ready"));
+        let report = LogReport {
+            errors: vec!["newest".into(), "oldest".into()],
+            fault_files: vec![],
+            fault_stack: vec![],
+        };
+        let text = report.compact();
+        assert!(text.find("newest") < text.find("oldest"));
+    }
 }

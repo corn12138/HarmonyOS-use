@@ -16,10 +16,11 @@ pub struct Check {
 pub struct DoctorReport {
     pub ok: bool,
     pub checks: Vec<Check>,
+    pub target: Option<String>,
 }
 
 /// 执行全部体检项。不要求设备在线——逐项报告真实状态。
-pub fn run(_hint_hdc: Option<&str>) -> DoctorReport {
+pub fn run(target: Option<&str>) -> DoctorReport {
     let mut checks = Vec::new();
 
     let hdc = match Hdc::detect() {
@@ -37,66 +38,87 @@ pub fn run(_hint_hdc: Option<&str>) -> DoctorReport {
                 name: "hdc".into(),
                 ok: false,
                 detail: e.detail,
-                fix: "export HM_HDC_PATH=/Applications/DevEco-Studio.app/Contents/sdk/default/openharmony/toolchains/hdc"
-                    .to_string(),
+                fix: e.next_step,
             });
             None
         }
     };
 
     let Some(hdc) = hdc else {
-        return DoctorReport { checks, ok: false };
+        return DoctorReport { checks, ok: false, target: None };
     };
 
-    match hdc.list_targets() {
-        Ok(targets) if targets.is_empty() => {
+    let selected = hdc.list_targets().and_then(|targets| {
+        for t in targets.iter().filter(|t| target.is_none_or(|id| id == t.serial)) {
+            let fix = match t.state {
+                TargetState::Connected => "",
+                TargetState::Unauthorized => "解锁手机并确认 USB 调试授权",
+                TargetState::Offline => "重新连接设备后运行 hmos doctor",
+            };
             checks.push(Check {
-                name: "device".into(),
-                ok: false,
-                detail: "无已连接设备".into(),
-                fix: "连接设备并开启 USB 调试；或启动模拟器后重跑 `hmos doctor`".into(),
+                name: format!("device {}", t.serial),
+                ok: fix.is_empty(),
+                detail: format!("{:?}", t.state),
+                fix: fix.into(),
             });
         }
-        Ok(targets) => {
-            for t in targets {
-                let (ok, fix) = match t.state {
-                    TargetState::Connected => (true, String::new()),
-                    TargetState::Unauthorized => (
-                        false,
-                        "在设备上允许 USB 调试授权弹窗后重试".to_string(),
-                    ),
-                    TargetState::Offline => (
-                        false,
-                        "`hdc kill && hdc start` 后重新插拔 USB".to_string(),
-                    ),
-                };
-                checks.push(Check {
-                    name: format!("device {}", t.serial),
-                    ok,
-                    detail: format!("{state:?}", state = t.state),
-                    fix,
-                });
+        crate::hdc::select_target(&targets, target)
+    });
+    let selected = match selected {
+        Ok(id) => {
+            // 传输已连接时再读一次布局，区分设备可见与 UI 自动化真正可用。
+            match crate::driver::UiDriver::new(&hdc, Some(&id)).read_layout() {
+                Ok(layout) => {
+                    let locked = matches!(
+                        layout.bundle.as_deref(),
+                        Some("com.ohos.screenlock" | "com.huawei.hmos.screenlock")
+                    );
+                    checks.push(Check {
+                        name: "uitest".into(),
+                        ok: !locked,
+                        detail: if locked {
+                            "当前是锁屏界面".into()
+                        } else {
+                            format!("已读取 {} 个元素", layout.elements.len())
+                        },
+                        fix: if locked {
+                            "解锁手机后运行 hmos doctor".into()
+                        } else {
+                            String::new()
+                        },
+                    });
+                }
+                Err(e) => checks.push(Check {
+                    name: "uitest".into(),
+                    ok: false,
+                    detail: e.detail,
+                    fix: e.next_step,
+                }),
             }
+            Some(id)
         }
-        Err(e) => checks.push(Check {
-            name: "device".into(),
-            ok: false,
-            detail: e.headline,
-            fix: "`hmos doctor` 重试".to_string(),
-        }),
-    }
-
-    DoctorReport {
-        ok: checks.iter().all(|c| c.ok),
-        checks,
-    }
+        Err(e) => {
+            checks.push(Check {
+                name: "target".into(),
+                ok: false,
+                detail: if e.detail.is_empty() {
+                    e.headline
+                } else {
+                    format!("{} {}", e.headline, e.detail)
+                },
+                fix: e.next_step,
+            });
+            None
+        }
+    };
+    DoctorReport { ok: checks.iter().all(|c| c.ok), checks, target: selected }
 }
 
 impl DoctorReport {
     /// 首句结论 + 逐条修复命令的人类可读输出。
     pub fn render(&self) -> String {
         if self.ok {
-            return "环境就绪：hdc 与设备均可用。".to_string();
+            return "环境就绪：hdc 已连接，设备读屏成功。".to_string();
         }
         let mut out = String::from("环境未就绪，按顺序执行以下修复：\n");
         for c in &self.checks {
