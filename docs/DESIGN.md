@@ -21,7 +21,10 @@ crates/hm-core/src/
   hdc.rs      hdc 探测（env HM_HDC_PATH → PATH → DevEco 内置路径）、shell/file 执行、设备状态
   uitest.rs   dumpLayout 解析（XML/JSON 双格式）→ 紧凑 Element（id/class/text/hint/bounds/clickable）
   driver.rs   UiDriver：dumpLayout / uiInput click / inputText / keyEvent / screenCap
-  session.rs  快照登记 + poka-yoke 漂移校验 + 增量观测 + 租约守卫
+  device.rs   Device trait（真机 UiDriver / 单测 FakeDevice）
+  action.rs   统一动作模型：字段表驱动校验 + capabilities + label 定位
+  batch.rs    批处理执行器：先解析定位再注入、首败即停、续跑提示、末尾一次增量观测
+  session.rs  快照登记（可落盘）+ 增量观测 + 租约守卫
   lease.rs    文件租约锁（owner/ttl/过期回收；Phase 2 迁移为设备进程锁）
   hilog.rs    hilog 错误聚合 + faultlog 崩溃栈读取
   deploy.rs   dev_deploy 闭环：build → install → start → 等首屏 → 聚合报错
@@ -37,9 +40,13 @@ crates/hm-core/src/
 4. **MCP 文本返回而非大 JSON**：核心高频返回（elements、logs）用紧凑文本省上下文 Token；结构化 JSON 保留在错误对象与失败三件套里。
 5. **Unknown 与 Rejected 严格分离**：Rejected 是防呆规则确定拒绝（安全，可修正参数后重试）；Unknown 是结果不可知（必须先读屏确认，禁止重放）。
 
+6. **一张字段表驱动校验与 capabilities**：`action::ACTIONS` 同时是解析白名单、错误文案和 `hm_capabilities` 输出，单测逐项解析保证三者不漂移。
+7. **定位先于注入**：所有定位（快照锚点 / label / 比例坐标）在发送任何 uiInput 前解析完；这一段的失败一律 Rejected，发送之后的失败才是 Unknown。
+
 ## 四、Phase 2 路线
 
+0. ✅ 统一动作模型 `act` + `wait_for` + label 定位 + CLI 快照落盘（已完成）。
 1. `uitest` daemon socket RPC 常驻连接（读屏 P50 < 150ms，见 SPEC 指标）。
 2. `AccessibilityExtensionAbility` 伴侣 App：Wi-Fi TLS 直连，脱离 USB。
-3. Flow 录制与断点续跑（`from_step`）。
+3. Flow：`~/.hmos-use/flows/` 存 v1 步骤文件，`flow validate/run --from N`、events.jsonl 与失败三件套（复用 batch 执行器，一步一批）。
 4. 多设备 `--target` 并行与设备池。

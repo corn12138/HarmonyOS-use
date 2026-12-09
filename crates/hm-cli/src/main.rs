@@ -1,9 +1,12 @@
-//! hmos CLI：doctor / elements / tap / text / key / screenshot / logs / deploy / lease。
+//! hmos CLI：doctor / elements / act / tap / text / key / capabilities / screenshot / logs / deploy / lease。
 
 use clap::{Parser, Subcommand};
 use hm_core::error::HmError;
 use hm_core::hdc::Hdc;
 use hm_core::lease::LeaseManager;
+use hm_core::action::{self, Action, Target};
+use hm_core::batch::run_batch;
+use hm_core::driver::UiDriver;
 use hm_core::session::Session;
 use std::process::ExitCode;
 
@@ -27,11 +30,15 @@ struct Cli {
 enum Cmd {
     /// 检测 hdc / 设备 / 授权 / uitest，输出可复制的修复命令。
     Doctor,
-    /// 读屏并输出紧凑元素清单。
+    /// 读屏并输出紧凑元素清单（快照按 owner 落盘，供后续 tap/act 引用）。
     Elements,
-    /// 点击元素（ID 来自最近一次 elements）。
+    /// 执行一个或一批动作：JSON 对象 / 数组 / {"steps":[...]}；传 `-` 从 stdin 读。
+    Act { steps: String },
+    /// 列出全部动作与字段（action_schema）。
+    Capabilities,
+    /// 点击最近一次 elements 快照里的元素；界面漂移即拒绝。
     Tap { element_id: String },
-    /// 向输入框注入文本。
+    /// 向最近一次 elements 快照里的输入框注入文本。
     Text { element_id: String, text: String },
     /// 系统按键：back / home。
     Key { name: String },
@@ -98,39 +105,46 @@ fn run(cli: &Cli) -> Result<String, HmError> {
                 Ok(report.render())
             }
         }
-        Cmd::Elements => with_session(cli, |sess, hdc| {
-            let id = sess.snapshot(&hdc)?;
+        Cmd::Elements => with_session(cli, |sess, dev| {
+            let id = sess.snapshot(dev)?;
             let snap = sess.get(&id).ok_or_else(|| HmError::snapshot_unknown(&id))?;
             Ok(format!("snapshot={id}\n{}", Session::compact(snap)))
         }),
-        Cmd::Tap { element_id } => with_session(cli, |sess, hdc| {
-            // CLI 一次性会话：以当前布局为准，ID 即 fresh 快照内的元素。
-            let snap_id = sess.snapshot(&hdc)?;
-            let res = sess.tap(&hdc, &snap_id, element_id);
-            Ok(action_text(&res))
-        }),
-        Cmd::Text { element_id, text } => with_session(cli, |sess, hdc| {
-            let snap_id = sess.snapshot(&hdc)?;
-            let res = sess.type_text(&hdc, &snap_id, element_id, text);
-            Ok(action_text(&res))
-        }),
-        Cmd::Key { name } => with_session(cli, |sess, hdc| {
-            let driver = hm_core::driver::UiDriver::new(&hdc, sess.target.as_deref());
-            match name.as_str() {
-                "back" => driver.key_back()?,
-                "home" => driver.key_home()?,
+        Cmd::Capabilities => {
+            let caps = serde_json::json!({ "action_schema": action::action_schema() });
+            serde_json::to_string_pretty(&caps).map_err(HmError::from_json)
+        }
+        Cmd::Act { steps: input } => {
+            let raw = if input == "-" {
+                let mut buf = String::new();
+                std::io::Read::read_to_string(&mut std::io::stdin(), &mut buf).map_err(HmError::from_io)?;
+                buf
+            } else {
+                input.clone()
+            };
+            let v: serde_json::Value = serde_json::from_str(&raw).map_err(HmError::from_json)?;
+            let steps = action::parse_steps(&v)?;
+            run_steps(cli, &steps)
+        }
+        Cmd::Tap { element_id } => {
+            let snapshot = latest_snapshot(cli)?;
+            run_steps(cli, &[Action::Tap(Target::Ref { snapshot, element: element_id.clone() })])
+        }
+        Cmd::Text { element_id, text } => {
+            let snapshot = latest_snapshot(cli)?;
+            let target = Some(Target::Ref { snapshot, element: element_id.clone() });
+            run_steps(cli, &[Action::Type { text: text.clone(), target }])
+        }
+        Cmd::Key { name } => {
+            let a = match name.as_str() {
+                "back" => Action::Back,
+                "home" => Action::Home,
                 other => {
-                    return Err(HmError::new(
-                        hm_core::error::FailureKind::Json,
-                        format!("未知按键 {other}。"),
-                        "支持 back / home。",
-                        String::new(),
-                    ))
+                    return Err(HmError::invalid_action(format!("未知按键 {other}，支持 back / home。"), ""))
                 }
-            }
-            let obs = sess.observe_public(&hdc, &[]);
-            Ok(format!("按键已注入。snapshot={} elements={}", obs.snapshot, obs.element_count))
-        }),
+            };
+            run_steps(cli, &[a])
+        }
         Cmd::Screenshot { path } => {
             let hdc = Hdc::detect()?;
             let target = cli.target.clone();
@@ -191,31 +205,43 @@ fn run(cli: &Cli) -> Result<String, HmError> {
     }
 }
 
+/// 加载该 owner 落盘的会话，执行后写回，保证跨进程的快照引用有效。
 fn with_session<F>(cli: &Cli, f: F) -> Result<String, HmError>
 where
-    F: FnOnce(&mut Session, &Hdc) -> Result<String, HmError>,
+    F: FnOnce(&mut Session, &UiDriver) -> Result<String, HmError>,
 {
     let hdc = Hdc::detect()?;
-    let mut sess = Session::new(&cli.owner, cli.target.as_deref());
-    f(&mut sess, &hdc)
+    let dev = UiDriver::new(&hdc, cli.target.as_deref());
+    let mut sess = Session::load(&cli.owner, cli.target.as_deref());
+    let out = f(&mut sess, &dev);
+    sess.save()?;
+    out
 }
 
-fn action_text(res: &hm_core::outcome::ActionResult) -> String {
-    let mut lines = vec![format!(
-        "{} -> {:?} (retry_safe={})",
-        res.action, res.outcome_dbg(), res.retry_safe
-    )];
-    lines.push(res.headline.clone());
-    if let Some(obs) = &res.observation {
-        lines.push(format!(
-            "snapshot={} elements={} added={} removed={}",
-            obs.snapshot,
-            obs.element_count,
-            obs.added.len(),
-            obs.removed.len()
-        ));
+fn latest_snapshot(cli: &Cli) -> Result<String, HmError> {
+    Session::load(&cli.owner, cli.target.as_deref())
+        .latest()
+        .map(|s| s.id.clone())
+        .ok_or_else(|| HmError::snapshot_unknown("(无)"))
+}
+
+fn run_steps(cli: &Cli, steps: &[Action]) -> Result<String, HmError> {
+    let mut failed = false;
+    let text = with_session(cli, |sess, dev| {
+        let report = run_batch(sess, dev, steps, &|ms| std::thread::sleep(std::time::Duration::from_millis(ms)));
+        failed = !report.ok;
+        if cli.json {
+            serde_json::to_string_pretty(&report).map_err(HmError::from_json)
+        } else {
+            Ok(report.compact())
+        }
+    })?;
+    if failed {
+        // 失败的批次仍要把报告打到 stdout（含续跑提示），退出码由 main 置为非零。
+        println!("{text}");
+        std::process::exit(2);
     }
-    lines.join("\n")
+    Ok(text)
 }
 
 fn now_ms() -> u64 {

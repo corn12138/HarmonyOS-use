@@ -30,6 +30,8 @@ pub struct ActionResult {
 #[derive(Debug, Clone, Serialize)]
 pub struct Observation {
     pub snapshot: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub bundle: Option<String>,
     pub element_count: usize,
     pub added: Vec<String>,
     pub removed: Vec<String>,
@@ -46,13 +48,13 @@ impl ActionResult {
         }
     }
 
-    pub fn applied(action: &str, headline: impl Into<String>, observation: Observation) -> Self {
+    pub fn applied(action: &str, headline: impl Into<String>, observation: Option<Observation>) -> Self {
         Self {
             action: action.to_string(),
             outcome: Outcome::Applied,
             retry_safe: true,
             headline: headline.into(),
-            observation: Some(observation),
+            observation,
             error: None,
         }
     }
@@ -114,12 +116,13 @@ mod tests {
     fn applied_is_retry_safe_with_observation() {
         let obs = Observation {
             snapshot: "s1".into(),
+            bundle: None,
             element_count: 3,
             added: vec![],
             removed: vec![],
             elements: vec![],
         };
-        let res = ActionResult::applied("tap", "已点击", obs);
+        let res = ActionResult::applied("tap", "已点击", Some(obs));
         assert!(res.retry_safe);
         assert!(res.observation.is_some());
     }

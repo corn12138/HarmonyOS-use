@@ -15,11 +15,16 @@ cargo build --release
 # 2. 读屏（紧凑文本，省上下文 Token）
 ./target/release/hmos elements
 
-# 3. 防呆点击：必须引用 elements 返回的元素 ID，界面漂移直接拒绝
+# 3. 防呆点击：引用上一次 elements 落盘的快照，界面漂移直接拒绝
 ./target/release/hmos tap e3
 
 # 4. 注入文本
 ./target/release/hmos text e5 "hello"
+
+# 4b. 批量动作 + 语义等待（字段见 `hmos capabilities`）
+./target/release/hmos act '[{"type":"launch_app","app":"com.huawei.hmos.settings"},
+  {"type":"wait_for","expect":{"app":"com.huawei.hmos.settings"},"timeout_ms":5000},
+  {"type":"tap","label":"蓝牙"}]'
 
 # 5. 一键开发闭环：构建 → 安装 → 启动 → 等首屏 → 聚合 hilog 报错与 faultlog 崩溃栈
 ./target/release/hmos deploy --project /path/to/harmonyos-app --bundle com.example.app
@@ -33,13 +38,14 @@ cargo build --release
 
 ## MCP 接入
 
-`hm-mcp` 是 stdio JSON-RPC MCP Server，默认只暴露 7 个工具（progressive disclosure）：
+`hm-mcp` 是 stdio JSON-RPC MCP Server，默认只暴露 8 个工具（progressive disclosure）：
 
 | 工具 | 用途 |
 | --- | --- |
 | `hm_status` | hdc/设备/租约状态 + 修复命令 |
+| `hm_capabilities` | 全部动作类型与字段（action_schema） |
 | `hm_elements` | 读屏并返回紧凑元素清单（自动登记快照） |
-| `hm_run_steps` | 批量 tap/text/key_back，失败即停、绝不重放 |
+| `hm_run_steps` | 批量 tap/longpress/type/swipe/scroll/back/home/launch_app/wait_for，失败即停、绝不重放 |
 | `hm_screenshot` | 按需截图（默认不截图） |
 | `hm_debug_logs` | hilog 错误 + faultlog 崩溃栈聚合 |
 | `hm_dev_deploy` | 构建→安装→启动→等首屏→聚合报错 |
@@ -57,7 +63,9 @@ Claude Code / Codex 配置示例：
 
 ## 安全模型
 
-- **快照绑定（poka-yoke）**：任何 `tap` / `text` 必须引用快照内的元素 ID；执行前重新读屏校验锚点（class+text），界面漂移即拒绝执行。
+- **快照绑定（poka-yoke）**：按元素 ID 操作必须引用快照（CLI 按 owner 落盘到 `~/.hmos-use/session-*.json`）；执行前重新读屏校验锚点（class+text），界面漂移即拒绝执行。
+- **label 定位**：逐级匹配「text 精确 → hint 精确 → 包含」，命中即停；同一层级命中多个直接拒绝（`ambiguous_element`），列出候选 ID 供补 `element_kind`。
+- **批次语义**：整批先校验，不合法则一条输入都不发；首个失败即停，区分 `completed` 与 `applied_actions`；已有变更生效时 `retry_safe=false` 并给出续跑步号。
 - **绝不盲目重放**：断线、超时等不确定结果一律返回 `outcome: unknown` + `retry_safe: false`，由 Agent 先读屏再决策。
 - **租约锁**：同一设备同一时刻只允许一个 owner（`hmos lease acquire --owner <name>`），过期租约自动可回收，活跃会话不可抢占。
 - **失败三件套**：批次失败自动落盘 `failure-elements.json` / `failure.png` / `failure-hilog.txt`（毫秒时间戳对齐）。
@@ -68,7 +76,7 @@ Claude Code / Codex 配置示例：
 crates/
   hm-core/   核心内核：hdc 封装、uitest 解析、会话快照、租约、部署闭环
   hm-cli/    hmos 命令行
-  hm-mcp/    stdio MCP Server（7 工具）
+  hm-mcp/    stdio MCP Server（8 工具）
 ```
 
 Phase 2 路线：`uitest` 常驻 daemon socket RPC（读屏 < 150ms）→ `AccessibilityExtensionAbility` + Wi-Fi TLS 伴侣 App。

@@ -1,8 +1,9 @@
 //! UI 注入/读屏驱动：封装 hdc shell 上的 uitest 命令。
 
-use crate::error::{FailureKind, HmError};
+use crate::device::{Device, Key};
+use crate::error::HmError;
 use crate::hdc::Hdc;
-use crate::uitest::{self, Element};
+use crate::uitest::{self, Element, Layout};
 
 pub const REMOTE_DUMP_PATH: &str = "/data/local/tmp/hm_layout";
 pub const REMOTE_CAP_PATH: &str = "/data/local/tmp/hm_screen.png";
@@ -27,6 +28,11 @@ impl<'a> UiDriver<'a> {
 
     /// dumpLayout 并解析为紧凑元素列表。
     pub fn elements(&self) -> Result<Vec<Element>, HmError> {
+        self.read_layout().map(|l| l.elements)
+    }
+
+    /// dumpLayout 并解析为完整布局（含前台 bundle 与屏幕尺寸）。
+    pub fn read_layout(&self) -> Result<Layout, HmError> {
         let raw = self
             .sh(&format!(
                 "uitest dumpLayout -p {REMOTE_DUMP_PATH} && cat {REMOTE_DUMP_PATH}"
@@ -42,13 +48,13 @@ impl<'a> UiDriver<'a> {
                     e
                 }
             })?;
-        let els = uitest::parse_layout(&raw);
-        if els.is_empty() {
+        let layout = uitest::parse_layout_full(&raw);
+        if layout.elements.is_empty() {
             return Err(HmError::uitest_unavailable(
                 "dumpLayout 无可交互元素（设备可能锁屏或当前页面非 UI）",
             ));
         }
-        Ok(els)
+        Ok(layout)
     }
 
     /// 按坐标点击。
@@ -84,6 +90,52 @@ impl<'a> UiDriver<'a> {
         self.sh(&format!("uitest screenCap -p {REMOTE_CAP_PATH}"))?;
         self.hdc
             .file_recv(self.target.as_deref(), REMOTE_CAP_PATH, local_path)
+    }
+}
+
+impl Device for UiDriver<'_> {
+    fn layout(&self) -> Result<Layout, HmError> {
+        self.read_layout()
+    }
+    fn click(&self, x: i32, y: i32) -> Result<(), HmError> {
+        UiDriver::click(self, x, y)
+    }
+    fn long_click(&self, x: i32, y: i32) -> Result<(), HmError> {
+        self.sh(&format!("uitest uiInput longClick {x} {y}")).map(|_| ())
+    }
+    fn input_text(&self, at: Option<(i32, i32)>, text: &str) -> Result<(), HmError> {
+        match at {
+            Some((x, y)) => UiDriver::input_text(self, x, y, text),
+            None => self
+                .sh(&format!("uitest uiInput text {}", shell_quote(text)))
+                .map(|_| ()),
+        }
+    }
+    fn swipe(&self, from: (i32, i32), to: (i32, i32), speed: i32) -> Result<(), HmError> {
+        UiDriver::swipe(self, from.0, from.1, to.0, to.1, speed)
+    }
+    fn key(&self, key: Key) -> Result<(), HmError> {
+        match key {
+            Key::Back => self.key_back(),
+            Key::Home => self.key_home(),
+        }
+    }
+    fn launch(&self, bundle: &str, ability: &str) -> Result<(), HmError> {
+        let out = self.sh(&format!(
+            "aa start -a {} -b {}",
+            shell_quote(ability),
+            shell_quote(bundle)
+        ))?;
+        // aa 失败时退出码仍可能为 0，只能看输出文案。
+        if out.to_ascii_lowercase().contains("error") || out.contains("失败") {
+            return Err(HmError::new(
+                crate::error::FailureKind::StartFailed,
+                format!("启动 {bundle}/{ability} 失败。"),
+                "确认应用已安装（`hdc shell bm dump -n <bundle>`）且 ability 名正确。",
+                out.trim().to_string(),
+            ));
+        }
+        Ok(())
     }
 }
 

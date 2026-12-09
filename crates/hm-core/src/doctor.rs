@@ -19,7 +19,7 @@ pub struct DoctorReport {
 }
 
 /// 执行全部体检项。不要求设备在线——逐项报告真实状态。
-pub fn run(hint_hdc: Option<&str>) -> DoctorReport {
+pub fn run(_hint_hdc: Option<&str>) -> DoctorReport {
     let mut checks = Vec::new();
 
     let hdc = match Hdc::detect() {

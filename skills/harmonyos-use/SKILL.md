@@ -27,6 +27,20 @@ hmos text e5 "hello"
 hmos logs
 ```
 
+## 批量动作（已知步骤一次发完）
+
+```bash
+hmos act '[{"type":"tap","label":"设置"},
+  {"type":"wait_for","expect":{"label":"蓝牙"},"timeout_ms":5000},
+  {"type":"tap","label":"蓝牙","element_kind":"Text"}]'
+```
+
+- 定位三选一：`snapshot`+`element` / `label`(+`element_kind`) / `x`+`y`（0..1 为屏幕比例）。
+- 导航后用 `wait_for`（`app` 或 `label`，`gone:true` 等消失）代替固定等待。
+- `ambiguous_element`：按返回的候选补 `element_kind` 或改用元素 ID。
+- 失败报告含 `resume:` 时只从提示的步号续跑，不要整批重放。
+- 全部动作与字段：`hmos capabilities`。
+
 ## 开发调试闭环（AI 改完代码后首选）
 
 ```bash
@@ -48,7 +62,8 @@ hmos deploy --project /path/to/app --bundle com.example.app
 | --- | --- |
 | `hmos doctor` | `hm_status` |
 | `hmos elements` | `hm_elements` |
-| 批量步骤 | `hm_run_steps`（失败即停、绝不重放） |
+| `hmos capabilities` | `hm_capabilities` |
+| `hmos act '<json>'` | `hm_run_steps`（失败即停、绝不重放） |
 | `hmos screenshot` | `hm_screenshot` |
 | `hmos logs` | `hm_debug_logs` |
 | `hmos deploy ...` | `hm_dev_deploy` |

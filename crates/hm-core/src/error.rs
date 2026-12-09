@@ -22,6 +22,9 @@ pub enum FailureKind {
     LeaseNotHeld,
     SnapshotUnknown,
     ElementMissing,
+    AmbiguousElement,
+    InvalidAction,
+    WaitTimeout,
     UiDrifted,
     BuildFailed,
     InstallFailed,
@@ -47,6 +50,9 @@ impl FailureKind {
         FailureKind::LeaseNotHeld,
         FailureKind::SnapshotUnknown,
         FailureKind::ElementMissing,
+        FailureKind::AmbiguousElement,
+        FailureKind::InvalidAction,
+        FailureKind::WaitTimeout,
         FailureKind::UiDrifted,
         FailureKind::BuildFailed,
         FailureKind::InstallFailed,
@@ -71,6 +77,9 @@ impl FailureKind {
             FailureKind::LeaseNotHeld => "lease_not_held",
             FailureKind::SnapshotUnknown => "snapshot_unknown",
             FailureKind::ElementMissing => "element_missing",
+            FailureKind::AmbiguousElement => "ambiguous_element",
+            FailureKind::InvalidAction => "invalid_action",
+            FailureKind::WaitTimeout => "wait_timeout",
             FailureKind::UiDrifted => "ui_drifted",
             FailureKind::BuildFailed => "build_failed",
             FailureKind::InstallFailed => "install_failed",
@@ -201,6 +210,42 @@ impl HmError {
         )
     }
 
+    pub fn element_missing(detail: impl Into<String>) -> Self {
+        Self::new(
+            FailureKind::ElementMissing,
+            "当前界面找不到目标元素，动作未执行。",
+            "执行 `hmos elements` 查看可见元素，改用存在的 label 或元素 ID。",
+            detail.into(),
+        )
+    }
+
+    pub fn ambiguous_element(detail: impl Into<String>) -> Self {
+        Self::new(
+            FailureKind::AmbiguousElement,
+            "label 命中多个元素，无法确定目标，动作未执行。",
+            "补充 element_kind 缩小范围，或改用 elements 返回的元素 ID + snapshot。",
+            detail.into(),
+        )
+    }
+
+    pub fn invalid_action(headline: impl Into<String>, detail: impl Into<String>) -> Self {
+        Self::new(
+            FailureKind::InvalidAction,
+            headline,
+            "运行 `hmos capabilities` 查看全部动作与字段；整批未发送任何输入。",
+            detail.into(),
+        )
+    }
+
+    pub fn wait_timeout(detail: impl Into<String>) -> Self {
+        Self::new(
+            FailureKind::WaitTimeout,
+            "等待条件在超时内未满足。",
+            "执行 `hmos elements` 查看当前界面；真机较慢时调大 timeout_ms。",
+            detail.into(),
+        )
+    }
+
     pub fn from_io(e: std::io::Error) -> Self {
         Self::new(FailureKind::Io, "本地 IO 失败。", "检查路径与权限后重试。", e.to_string())
     }
@@ -226,6 +271,10 @@ mod tests {
             HmError::ui_drifted("x"),
             HmError::outcome_unknown("x"),
             HmError::app_crashed("x"),
+            HmError::element_missing("x"),
+            HmError::ambiguous_element("x"),
+            HmError::invalid_action("x", "y"),
+            HmError::wait_timeout("x"),
         ];
         for e in &kinds {
             assert!(!e.headline.is_empty(), "{:?} 缺少首句结论", e.kind);

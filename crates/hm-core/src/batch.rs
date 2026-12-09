@@ -1,0 +1,460 @@
+//! 批处理执行器：CLI `act` 与 MCP `hm_run_steps` 共用。
+//!
+//! 语义与 android-use 对齐：
+//! - 整批先校验（在 action::parse_steps 完成），不合法则一条输入都不发；
+//! - 首个失败即停，区分「完成的步数」和「已生效的变更数」；
+//! - 只要有变更已生效或结果未知，整批 retry_safe=false，给出从第几步续跑的提示；
+//! - 结束时只读一次屏做增量观测，而不是每步都读。
+
+use crate::action::{resolve_label, visible_labels, Action, Direction, Expect, Target};
+use crate::device::{Device, Key};
+use crate::error::{FailureKind, HmError};
+use crate::outcome::{ActionResult, Observation, Outcome};
+use crate::session::{find_anchor, Session};
+use crate::uitest::{Element, Layout};
+use serde::Serialize;
+use std::time::Instant;
+
+#[derive(Debug, Clone, Serialize)]
+pub struct StepReport {
+    /// 从 1 计。
+    pub index: usize,
+    pub action: String,
+    pub outcome: Outcome,
+    pub headline: String,
+    pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub error: Option<serde_json::Value>,
+}
+
+#[derive(Debug, Clone, Serialize)]
+pub struct BatchReport {
+    pub ok: bool,
+    pub total: usize,
+    pub completed: usize,
+    pub applied_actions: usize,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub stopped_at: Option<usize>,
+    pub retry_safe: bool,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub resume_hint: Option<String>,
+    pub elapsed_ms: u64,
+    pub steps: Vec<StepReport>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub observation: Option<Observation>,
+}
+
+/// `sleep` 由调用方注入：真机传 thread::sleep，单测传空函数。
+pub fn run_batch(
+    sess: &mut Session,
+    dev: &dyn Device,
+    steps: &[Action],
+    sleep: &dyn Fn(u64),
+) -> BatchReport {
+    let started = Instant::now();
+    let baseline: Vec<Element> = sess.latest().map(|s| s.elements.clone()).unwrap_or_default();
+    let mut reports = Vec::with_capacity(steps.len());
+    let mut applied_actions = 0usize;
+    let mut stopped_at = None;
+    let mut lease_checked = false;
+
+    for (i, action) in steps.iter().enumerate() {
+        let t0 = Instant::now();
+        let res = if action.mutates() && !lease_checked {
+            lease_checked = true;
+            match sess.guard_lease() {
+                Ok(()) => exec(sess, dev, action, sleep),
+                Err(e) => ActionResult::rejected(action.name(), e.headline.clone(), e.to_json()),
+            }
+        } else {
+            exec(sess, dev, action, sleep)
+        };
+        if res.outcome == Outcome::Applied && action.mutates() {
+            applied_actions += 1;
+        }
+        let failed = res.outcome != Outcome::Applied;
+        reports.push(StepReport {
+            index: i + 1,
+            action: action.describe(),
+            outcome: res.outcome,
+            headline: res.headline,
+            elapsed_ms: t0.elapsed().as_millis() as u64,
+            error: res.error,
+        });
+        if failed {
+            stopped_at = Some(i + 1);
+            break;
+        }
+    }
+
+    let last_unknown = reports.last().is_some_and(|r| r.outcome == Outcome::Unknown);
+    let retry_safe = stopped_at.is_none() || (applied_actions == 0 && !last_unknown);
+    let resume_hint = stopped_at.and_then(|n| {
+        if last_unknown {
+            Some(format!(
+                "第 {n} 步结果未知：先 `hmos elements` 读屏确认，未生效则从第 {n} 步续跑，已生效则从第 {} 步续跑。",
+                n + 1
+            ))
+        } else if applied_actions > 0 {
+            Some(format!("前 {applied_actions} 个变更已生效，不要整批重放：修正第 {n} 步后只从第 {n} 步续跑。"))
+        } else {
+            None
+        }
+    });
+    let observation = sess.observe(dev, &baseline);
+    BatchReport {
+        ok: stopped_at.is_none(),
+        total: steps.len(),
+        completed: reports.iter().filter(|r| r.outcome == Outcome::Applied).count(),
+        applied_actions,
+        stopped_at,
+        retry_safe,
+        resume_hint,
+        elapsed_ms: started.elapsed().as_millis() as u64,
+        steps: reports,
+        observation,
+    }
+}
+
+fn exec(sess: &Session, dev: &dyn Device, action: &Action, sleep: &dyn Fn(u64)) -> ActionResult {
+    let name = action.name();
+    let reject = |e: HmError| ActionResult::rejected(name, e.headline.clone(), e.to_json());
+
+    // 先把定位全部解析成坐标：这一段失败时设备上什么都没发生。
+    let sent: Result<String, HmError> = match action {
+        Action::Tap(t) | Action::LongPress(t) => {
+            let (p, el) = match resolve(sess, dev, t) {
+                Ok(v) => v,
+                Err(e) => return reject(e),
+            };
+            let r = if matches!(action, Action::Tap(_)) { dev.click(p.0, p.1) } else { dev.long_click(p.0, p.1) };
+            r.map(|_| format!("已{} {} @({},{})", if name == "tap" { "点击" } else { "长按" }, label_of(el.as_ref()), p.0, p.1))
+        }
+        Action::Type { text, target } => {
+            let at = match target {
+                Some(t) => match resolve(sess, dev, t) {
+                    Ok((p, _)) => Some(p),
+                    Err(e) => return reject(e),
+                },
+                None => None,
+            };
+            dev.input_text(at, text).map(|_| format!("已输入 {} 个字符。", text.chars().count()))
+        }
+        Action::Swipe { from, to, speed } => {
+            let screen = if [from.0, from.1, to.0, to.1].iter().all(|v| *v <= 1.0) {
+                match dev.layout().and_then(screen_of) {
+                    Ok(s) => Some(s),
+                    Err(e) => return reject(e),
+                }
+            } else {
+                None
+            };
+            let a = to_px(*from, screen);
+            let b = to_px(*to, screen);
+            dev.swipe(a, b, *speed).map(|_| format!("已滑动 ({},{})→({},{})", a.0, a.1, b.0, b.1))
+        }
+        Action::Scroll { direction, target } => {
+            let region = match target {
+                Some(Target::Point { .. }) => {
+                    return reject(HmError::invalid_action("scroll 的容器只能用 snapshot+element 或 label 指定。", ""))
+                }
+                Some(t) => match resolve(sess, dev, t) {
+                    Ok((_, Some(el))) => el.bounds,
+                    Ok((_, None)) => unreachable!("非坐标定位必有元素"),
+                    Err(e) => return reject(e),
+                },
+                None => match dev.layout().and_then(screen_of) {
+                    Ok((w, h)) => (0, 0, w, h),
+                    Err(e) => return reject(e),
+                },
+            };
+            let (a, b) = scroll_gesture(region, *direction);
+            dev.swipe(a, b, 2000).map(|_| format!("已滚动 {direction:?}").to_lowercase())
+        }
+        Action::Back => dev.key(Key::Back).map(|_| "已按返回键。".into()),
+        Action::Home => dev.key(Key::Home).map(|_| "已回到桌面。".into()),
+        Action::LaunchApp { app, ability } => dev.launch(app, ability).map(|_| format!("已启动 {app}/{ability}。")),
+        Action::WaitFor { expect, timeout_ms, poll_ms } => {
+            return wait_for(dev, expect, *timeout_ms, *poll_ms, sleep);
+        }
+    };
+
+    match sent {
+        Ok(headline) => ActionResult::applied(name, headline, None),
+        // 命令已发出但报告失败：能确定没生效的（如 aa start 明确报错）算拒绝，其余一律未知。
+        Err(e) if matches!(e.kind, FailureKind::StartFailed) => reject(e),
+        Err(e) => ActionResult::unknown(name, &HmError::outcome_unknown(format!("{}：{}", e.headline, e.detail))),
+    }
+}
+
+/// 解析定位，返回点击坐标与目标元素（坐标定位时为 None）。
+fn resolve(sess: &Session, dev: &dyn Device, t: &Target) -> Result<((i32, i32), Option<Element>), HmError> {
+    match t {
+        Target::Ref { snapshot, element } => {
+            let snap = sess.get(snapshot).ok_or_else(|| HmError::snapshot_unknown(snapshot))?;
+            let el = snap
+                .elements
+                .iter()
+                .find(|e| &e.id == element)
+                .ok_or_else(|| HmError::element_missing(format!("快照 {snapshot} 中没有 {element}")))?;
+            let fresh = dev.layout()?;
+            let anchor = find_anchor(&fresh.elements, el).ok_or_else(|| {
+                HmError::ui_drifted(format!("{element}@{snapshot} [{}] \"{}\" 已不在当前界面", el.class, el.text))
+            })?;
+            Ok((anchor.center(), Some(anchor.clone())))
+        }
+        Target::Label { label, kind } => {
+            let fresh = dev.layout()?;
+            match resolve_label(&fresh.elements, label, kind.as_deref()) {
+                Ok(el) => Ok((el.center(), Some(el.clone()))),
+                Err(mut e) => {
+                    if e.kind == FailureKind::ElementMissing {
+                        e.detail = format!("{}；当前可见：{}", e.detail, visible_labels(&fresh.elements, 15));
+                    }
+                    Err(e)
+                }
+            }
+        }
+        Target::Point { x, y } => {
+            let screen = if *x <= 1.0 && *y <= 1.0 { Some(screen_of(dev.layout()?)?) } else { None };
+            Ok((to_px((*x, *y), screen), None))
+        }
+    }
+}
+
+fn wait_for(dev: &dyn Device, expect: &Expect, timeout_ms: u64, poll_ms: u64, sleep: &dyn Fn(u64)) -> ActionResult {
+    let start = Instant::now();
+    // 次数上限保证注入空 sleep 的单测也会结束。
+    let max_attempts = timeout_ms / poll_ms + 1;
+    let mut last: Option<Layout> = None;
+    for attempt in 0..max_attempts {
+        if let Ok(l) = dev.layout() {
+            if satisfied(&l, expect) {
+                return ActionResult::applied(
+                    "wait_for",
+                    format!("条件已满足（{}ms）。", start.elapsed().as_millis()),
+                    None,
+                );
+            }
+            last = Some(l);
+        }
+        if start.elapsed().as_millis() as u64 >= timeout_ms || attempt + 1 == max_attempts {
+            break;
+        }
+        sleep(poll_ms);
+    }
+    let detail = match &last {
+        Some(l) => format!(
+            "当前 app={}；可见：{}",
+            l.bundle.as_deref().unwrap_or("?"),
+            visible_labels(&l.elements, 15)
+        ),
+        None => "超时期间一次也没读到屏幕".into(),
+    };
+    let e = HmError::wait_timeout(detail);
+    ActionResult::rejected("wait_for", e.headline.clone(), e.to_json())
+}
+
+fn satisfied(l: &Layout, expect: &Expect) -> bool {
+    if let Some(app) = &expect.app {
+        if l.bundle.as_deref() != Some(app.as_str()) {
+            return false;
+        }
+    }
+    if let Some(label) = &expect.label {
+        // 命中多个也算「出现」：wait_for 只关心存在性。
+        let present = match resolve_label(&l.elements, label, expect.element_kind.as_deref()) {
+            Ok(_) => true,
+            Err(e) => e.kind == FailureKind::AmbiguousElement,
+        };
+        if present == expect.gone {
+            return false;
+        }
+    }
+    true
+}
+
+fn screen_of(l: Layout) -> Result<(i32, i32), HmError> {
+    l.screen.ok_or_else(|| HmError::uitest_unavailable("布局里没有根节点尺寸，无法换算比例坐标；请改用像素坐标"))
+}
+
+fn to_px(p: (f64, f64), screen: Option<(i32, i32)>) -> (i32, i32) {
+    match screen {
+        Some((w, h)) => ((p.0 * w as f64).round() as i32, (p.1 * h as f64).round() as i32),
+        None => (p.0.round() as i32, p.1.round() as i32),
+    }
+}
+
+/// direction 指内容方向：down = 想看下面的内容，手指从下往上划。
+fn scroll_gesture(b: (i32, i32, i32, i32), d: Direction) -> ((i32, i32), (i32, i32)) {
+    let (x1, y1, x2, y2) = b;
+    let (cx, cy) = ((x1 + x2) / 2, (y1 + y2) / 2);
+    let at = |lo: i32, hi: i32, f: f64| lo + ((hi - lo) as f64 * f) as i32;
+    match d {
+        Direction::Down => ((cx, at(y1, y2, 0.75)), (cx, at(y1, y2, 0.25))),
+        Direction::Up => ((cx, at(y1, y2, 0.25)), (cx, at(y1, y2, 0.75))),
+        Direction::Right => ((at(x1, x2, 0.75), cy), (at(x1, x2, 0.25), cy)),
+        Direction::Left => ((at(x1, x2, 0.25), cy), (at(x1, x2, 0.75), cy)),
+    }
+}
+
+fn label_of(el: Option<&Element>) -> String {
+    match el {
+        Some(e) if !e.text.is_empty() => format!("[{}] \"{}\"", e.class, e.text),
+        Some(e) => format!("[{}]", e.class),
+        None => "坐标".into(),
+    }
+}
+
+impl BatchReport {
+    /// MCP / CLI 的紧凑文本：首行结论，失败时给出原因、下一步与续跑提示。
+    pub fn compact(&self) -> String {
+        let mut out = Vec::new();
+        match self.stopped_at {
+            None => out.push(format!(
+                "ok {}/{} · applied={} · {}ms",
+                self.completed, self.total, self.applied_actions, self.elapsed_ms
+            )),
+            Some(n) => {
+                let step = &self.steps[n - 1];
+                let code = step.error.as_ref().and_then(|e| e.get("error")).and_then(|v| v.as_str()).unwrap_or("failed");
+                out.push(format!("failed at step {n}/{} ({}): {code} — {}", self.total, step.action, step.headline));
+                if let Some(e) = &step.error {
+                    for k in ["detail", "next_step"] {
+                        if let Some(v) = e.get(k).and_then(|v| v.as_str()).filter(|v| !v.is_empty()) {
+                            out.push(format!("  {k}: {v}"));
+                        }
+                    }
+                }
+                out.push(format!(
+                    "completed={} applied={} retry_safe={}",
+                    self.completed, self.applied_actions, self.retry_safe
+                ));
+                if let Some(h) = &self.resume_hint {
+                    out.push(format!("resume: {h}"));
+                }
+            }
+        }
+        if let Some(o) = &self.observation {
+            out.push(format!(
+                "app={} snapshot={} elements={} (+{} -{})",
+                o.bundle.as_deref().unwrap_or("?"),
+                o.snapshot,
+                o.element_count,
+                o.added.len(),
+                o.removed.len()
+            ));
+            const SHOW: usize = 12;
+            for (sign, list) in [("+", &o.added), ("-", &o.removed)] {
+                for k in list.iter().take(SHOW) {
+                    out.push(format!("  {sign} {k}"));
+                }
+                if list.len() > SHOW {
+                    out.push(format!("  {sign} …另 {} 个", list.len() - SHOW));
+                }
+            }
+        }
+        out.join("\n")
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use crate::action::parse_steps;
+    use crate::device::fake::{el, layout, FakeDevice};
+    use serde_json::json;
+
+    fn session() -> Session {
+        let mut s = Session::new("t", None);
+        s.lease_guard = false;
+        s
+    }
+    fn no_sleep(_: u64) {}
+
+    fn home() -> Layout {
+        layout("com.home", vec![el("e1", "Button", "设置", (0, 0, 100, 100)), el("e2", "Button", "相机", (0, 200, 100, 300))])
+    }
+    fn settings() -> Layout {
+        layout("com.settings", vec![el("e1", "Text", "蓝牙", (0, 0, 100, 100))])
+    }
+
+    #[test]
+    fn label_tap_then_wait_for_app() {
+        let dev = FakeDevice::new(vec![home(), settings()]);
+        let mut s = session();
+        let steps = parse_steps(&json!([
+            {"type":"tap","label":"设置"},
+            {"type":"wait_for","expect":{"app":"com.settings"},"timeout_ms":1000}
+        ]))
+        .unwrap();
+        let r = run_batch(&mut s, &dev, &steps, &no_sleep);
+        assert!(r.ok, "{}", r.compact());
+        assert_eq!(r.applied_actions, 1);
+        assert_eq!(dev.sent.borrow().as_slice(), ["click 50 50"]);
+        assert_eq!(r.observation.unwrap().bundle.as_deref(), Some("com.settings"));
+    }
+
+    #[test]
+    fn drifted_ref_sends_nothing_and_is_retry_safe() {
+        let dev = FakeDevice::new(vec![settings()]);
+        let mut s = session();
+        let snap = s.register(home());
+        let steps = parse_steps(&json!({"type":"tap","snapshot":snap,"element":"e2"})).unwrap();
+        let r = run_batch(&mut s, &dev, &steps, &no_sleep);
+        assert!(!r.ok);
+        assert!(dev.sent.borrow().is_empty(), "漂移时不得注入");
+        assert!(r.retry_safe);
+        assert!(r.compact().contains("ui_drifted"));
+    }
+
+    #[test]
+    fn failure_after_mutation_is_not_retry_safe_and_hints_resume() {
+        let dev = FakeDevice::new(vec![home()]);
+        let mut s = session();
+        let steps = parse_steps(&json!([{"type":"back"},{"type":"tap","label":"不存在"},{"type":"home"}])).unwrap();
+        let r = run_batch(&mut s, &dev, &steps, &no_sleep);
+        assert_eq!(r.stopped_at, Some(2));
+        assert_eq!(r.applied_actions, 1);
+        assert!(!r.retry_safe);
+        assert!(r.resume_hint.as_deref().unwrap().contains("第 2 步"));
+        assert_eq!(dev.sent.borrow().len(), 1, "失败后不再执行后续步骤");
+        assert!(r.compact().contains("\"设置\""), "找不到时列出可见 label");
+    }
+
+    #[test]
+    fn send_error_is_unknown_and_stops() {
+        let mut dev = FakeDevice::new(vec![home()]);
+        dev.fail_input_at = Some(0);
+        let mut s = session();
+        let steps = parse_steps(&json!([{"type":"tap","x":10,"y":10},{"type":"back"}])).unwrap();
+        let r = run_batch(&mut s, &dev, &steps, &no_sleep);
+        assert_eq!(r.steps[0].outcome, Outcome::Unknown);
+        assert!(!r.retry_safe);
+        assert!(r.resume_hint.unwrap().contains("第 2 步"));
+        assert_eq!(dev.sent.borrow().len(), 1);
+    }
+
+    #[test]
+    fn wait_for_times_out_with_visible_labels() {
+        let dev = FakeDevice::new(vec![home()]);
+        let mut s = session();
+        let steps = parse_steps(&json!({"type":"wait_for","expect":{"label":"蓝牙"},"timeout_ms":600,"poll_ms":100})).unwrap();
+        let r = run_batch(&mut s, &dev, &steps, &no_sleep);
+        assert!(!r.ok);
+        assert!(r.retry_safe, "只读等待失败不影响重试");
+        assert!(r.compact().contains("wait_timeout"));
+    }
+
+    #[test]
+    fn normalized_point_and_scroll_use_screen_size() {
+        let dev = FakeDevice::new(vec![home()]);
+        let mut s = session();
+        let steps = parse_steps(&json!([{"type":"tap","x":0.5,"y":0.25},{"type":"scroll","direction":"down"}])).unwrap();
+        let r = run_batch(&mut s, &dev, &steps, &no_sleep);
+        assert!(r.ok, "{}", r.compact());
+        let sent = dev.sent.borrow();
+        assert_eq!(sent[0], "click 500 500");
+        assert_eq!(sent[1], "swipe (500, 1500) (500, 500) 2000");
+    }
+}

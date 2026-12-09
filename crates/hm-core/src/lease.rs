@@ -40,6 +40,11 @@ pub fn now_ms() -> u64 {
 
 impl LeaseManager {
     pub fn new() -> Result<LeaseManager, HmError> {
+        Ok(LeaseManager { dir: Self::home_dir()? })
+    }
+
+    /// 本工具的宿主机状态目录（HMOS_USE_HOME 或 ~/.hmos-use），不存在则创建。
+    pub fn home_dir() -> Result<PathBuf, HmError> {
         let dir = std::env::var("HMOS_USE_HOME")
             .map(PathBuf::from)
             .unwrap_or_else(|_| {
@@ -47,7 +52,7 @@ impl LeaseManager {
                 Path::new(&home).join(".hmos-use")
             });
         std::fs::create_dir_all(&dir).map_err(HmError::from_io)?;
-        Ok(LeaseManager { dir })
+        Ok(dir)
     }
 
     fn lease_path(&self, target: &str) -> PathBuf {

@@ -4,11 +4,10 @@
 //! 常驻 daemon socket RPC 是后续性能优化路径（读屏目标 < 150ms）。
 //! dumpLayout 在不同系统版本可能产出 XML 或 JSON 布局树，解析层两者都支持。
 
-use crate::error::HmError;
-use serde::Serialize;
+use serde::{Deserialize, Serialize};
 
 /// 从布局中提取的元素（紧凑语义，省上下文 Token）。
-#[derive(Debug, Clone, Serialize)]
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 pub struct Element {
     /// 快照内稳定短 ID，如 "e12"。
     pub id: String,
@@ -49,6 +48,60 @@ impl Element {
         };
         let c = self.center();
         format!("{} [{}] {} @({},{}){}", self.id, self.class, label, c.0, c.1, flag_sfx)
+    }
+}
+
+/// 一次读屏的完整结果：元素 + 前台应用 + 屏幕尺寸。
+#[derive(Debug, Clone, Default, Serialize, Deserialize, PartialEq)]
+pub struct Layout {
+    /// 前台应用包名（布局根节点的 bundleName；旧系统可能缺失）。
+    pub bundle: Option<String>,
+    /// 根节点 bounds 推出的屏幕宽高，用于归一化坐标与 scroll。
+    pub screen: Option<(i32, i32)>,
+    pub elements: Vec<Element>,
+}
+
+/// 解析完整布局：元素清单之外，额外取根节点的 bundleName 与屏幕尺寸。
+pub fn parse_layout_full(raw: &str) -> Layout {
+    let elements = parse_layout(raw);
+    let (bundle, screen) = root_meta(raw);
+    Layout { bundle, screen, elements }
+}
+
+fn root_meta(raw: &str) -> (Option<String>, Option<(i32, i32)>) {
+    let size = |b: &str| parse_bounds(b).map(|(x1, y1, x2, y2)| (x2 - x1, y2 - y1));
+    if let Ok(doc) = roxmltree::Document::parse(raw.trim()) {
+        let root = doc.root_element();
+        let bundle = doc
+            .descendants()
+            .find_map(|n| n.attribute("bundleName"))
+            .filter(|b| !b.is_empty())
+            .map(str::to_string);
+        return (bundle, root.attribute("bounds").and_then(size));
+    }
+    if let Ok(root) = serde_json::from_str::<serde_json::Value>(raw.trim()) {
+        let attrs = root.get("attributes").unwrap_or(&root);
+        let mut bundle = None;
+        find_json_bundle(&root, &mut bundle);
+        return (bundle, size(&json_attr(attrs, &["bounds"])));
+    }
+    (None, None)
+}
+
+fn find_json_bundle(node: &serde_json::Value, out: &mut Option<String>) {
+    if out.is_some() {
+        return;
+    }
+    let attrs = node.get("attributes").unwrap_or(node);
+    let b = json_attr(attrs, &["bundleName"]);
+    if !b.is_empty() {
+        *out = Some(b);
+        return;
+    }
+    if let Some(children) = node.get("children").and_then(|c| c.as_array()) {
+        for c in children {
+            find_json_bundle(c, out);
+        }
     }
 }
 
@@ -221,6 +274,15 @@ mod tests {
         assert_eq!(els.len(), 1);
         assert_eq!(els[0].class, "Button");
         assert_eq!(els[0].center(), (2, 3));
+    }
+
+    #[test]
+    fn layout_meta_from_json_root() {
+        let json = r#"{"attributes":{"bounds":"[0,0][1260,2720]"},"children":[{"attributes":{"bundleName":"com.example.app","type":"Button","text":"OK","bounds":"[1,2][3,4]","clickable":"true"},"children":[]}]}"#;
+        let l = parse_layout_full(json);
+        assert_eq!(l.bundle.as_deref(), Some("com.example.app"));
+        assert_eq!(l.screen, Some((1260, 2720)));
+        assert_eq!(l.elements.len(), 1);
     }
 
     #[test]

@@ -3,7 +3,6 @@
 //! 这是「开发调试一体化」的核心：AI 改完代码后一条命令拿到
 //! 构建/安装/启动/首屏/报错 的完整结论，失败自动附上日志与崩溃栈。
 
-use crate::driver::UiDriver;
 use crate::error::{FailureKind, HmError};
 use crate::hdc::Hdc;
 use crate::hilog;
