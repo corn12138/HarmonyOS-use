@@ -6,7 +6,7 @@ members = ["crates/hm-core", "crates/hm-cli", "crates/hm-mcp"]
 version = "0.1.0"
 edition = "2021"
 license = "MIT"
-repository = "https://github.com/leeguooooo/HarmoneyOS-use"
+repository = "https://github.com/corn12138/HarmonyOS-use"
 
 [workspace.dependencies]
 serde = { version = "1", features = ["derive"] }
