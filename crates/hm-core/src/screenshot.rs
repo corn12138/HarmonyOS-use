@@ -5,6 +5,19 @@ use image::{imageops::FilterType, ImageFormat};
 use std::io::{Cursor, Write};
 use std::path::Path;
 
+/// 将屏幕比例换成原图的像素框，截图与 OCR 必须对齐到同一组像素边界。
+pub(crate) fn pixel_region(crop: Option<[f64; 4]>, width: u32, height: u32) -> [u32; 4] {
+    let [x, y, w, h] = crop.unwrap_or([0.0, 0.0, 1.0, 1.0]);
+    let rect = |start: f64, size: f64, total: u32| {
+        let lo = ((start * total as f64).floor() as u32).min(total - 1);
+        let hi = (((start + size) * total as f64).ceil() as u32).clamp(lo + 1, total);
+        (lo, hi)
+    };
+    let (left, right) = rect(x, w, width);
+    let (top, bottom) = rect(y, h, height);
+    [left, top, right, bottom]
+}
+
 #[derive(Clone, Copy, Default)]
 pub struct ScreenshotOptions {
     pub crop: Option<[f64; 4]>,
@@ -48,15 +61,9 @@ impl ScreenshotOptions {
             // 按原尺寸传输时保留设备生成的 PNG 字节。
             return Ok(png);
         }
-        if let Some([x, y, w, h]) = self.crop {
-            let rect = |start: f64, size: f64, total: u32| {
-                let lo = ((start * total as f64).floor() as u32).min(total - 1);
-                let hi = (((start + size) * total as f64).ceil() as u32).clamp(lo + 1, total);
-                (lo, hi - lo)
-            };
-            let (left, width) = rect(x, w, img.width());
-            let (top, height) = rect(y, h, img.height());
-            img = img.crop_imm(left, top, width, height);
+        if self.crop.is_some() {
+            let [x, y, right, bottom] = pixel_region(self.crop, img.width(), img.height());
+            img = img.crop_imm(x, y, right - x, bottom - y);
         }
         if let Some(limit) = self.max_width.filter(|limit| *limit < img.width()) {
             img = img.resize(limit, img.height(), FilterType::Triangle);

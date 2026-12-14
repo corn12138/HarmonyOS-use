@@ -13,9 +13,11 @@ pub mod hdc;
 pub mod hilog;
 pub mod lease;
 pub mod outcome;
+pub mod read_text;
 pub mod screenshot;
 pub mod session;
 pub mod uitest;
+pub mod visual;
 
 pub use error::{FailureKind, HmError};
 pub use hdc::Hdc;

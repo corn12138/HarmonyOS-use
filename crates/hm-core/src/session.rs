@@ -36,6 +36,142 @@ pub struct ScreenRead {
 }
 
 impl ScreenRead {
+    fn project(
+        bundle: &Option<String>,
+        screen: Option<(i32, i32)>,
+        rows: &[Element],
+        base: Option<&Snapshot>,
+        query: Option<&str>,
+    ) -> Self {
+        let query = query.map(|q| q.trim().to_lowercase());
+        let matches = |e: &Element| {
+            query.as_ref().is_none_or(|q| {
+                [&e.text, &e.hint, &e.description, &e.identifier, &e.class]
+                    .iter()
+                    .any(|field| field.to_lowercase().contains(q))
+            })
+        };
+        let base = base.filter(|s| s.bundle == *bundle && s.screen == screen);
+        let element_count = rows.len();
+        let (elements, removed) = match base {
+            None => (
+                rows.iter().filter(|e| matches(e)).cloned().collect(),
+                vec![],
+            ),
+            Some(old) if old.elements == rows => (vec![], vec![]),
+            Some(old) => {
+                // 两帧应用相同筛选条件。行还在屏上但不再匹配时，也要从调用方的视图移除。
+                let before: BTreeMap<_, _> = old
+                    .elements
+                    .iter()
+                    .filter(|e| matches(e))
+                    .map(|e| (&e.id, e))
+                    .collect();
+                let after: std::collections::BTreeSet<_> =
+                    rows.iter().filter(|e| matches(e)).map(|e| &e.id).collect();
+                let changed = rows
+                    .iter()
+                    .filter(|e| matches(e) && before.get(&e.id).copied() != Some(e))
+                    .cloned()
+                    .collect();
+                let removed = old
+                    .elements
+                    .iter()
+                    .filter(|e| before.contains_key(&e.id) && !after.contains(&e.id))
+                    .map(|e| e.id.clone())
+                    .collect();
+                (changed, removed)
+            }
+        };
+        ScreenRead {
+            snapshot: String::new(),
+            bundle: bundle.clone(),
+            screen,
+            element_count,
+            baseline: base.map(|s| s.id.clone()),
+            elements,
+            removed,
+            hint: screen
+                .filter(|&(_, h)| {
+                    h > 0
+                        && rows
+                            .iter()
+                            .filter(|e| {
+                                let y = e.center().1;
+                                e.window_bundle.is_none()
+                                    && (!e.text.is_empty()
+                                        || !e.hint.is_empty()
+                                        || !e.description.is_empty())
+                                    && y > h / 12
+                                    && y < h - h / 12
+                            })
+                            .take(2)
+                            .count()
+                            < 2
+                })
+                .map(|_| "可读标签较少，可用 hmos read-text --crop x,y,w,h 读取画面文字。"),
+        }
+    }
+
+    /// 引用仍指向完整快照；精简输出只省略几何和重复的辅助属性。
+    pub fn brief(&self) -> serde_json::Value {
+        let rows: Vec<_> = self
+            .elements
+            .iter()
+            .map(|e| {
+                let mut row = vec![e.id.as_str(), e.class.as_str(), e.label()];
+                if let Some(window) = &e.window_bundle {
+                    row.push(window);
+                }
+                row
+            })
+            .collect();
+        let mut data = serde_json::json!({
+            "snapshot": self.snapshot, "bundle": self.bundle,
+            "element_count": self.element_count, "rows": rows,
+        });
+        if let Some(base) = &self.baseline {
+            data["baseline"] = serde_json::json!(base);
+            data["removed"] = serde_json::json!(self.removed);
+        }
+        if let Some(hint) = self.hint {
+            data["hint"] = serde_json::json!(hint);
+        }
+        data
+    }
+
+    pub fn brief_text(&self) -> String {
+        if self.baseline.as_ref() == Some(&self.snapshot) {
+            return format!("{} unchanged", self.snapshot);
+        }
+        let mut header = format!(
+            "{} {} rows={}/{}",
+            self.snapshot,
+            self.bundle.as_deref().unwrap_or("?"),
+            self.elements.len(),
+            self.element_count
+        );
+        if let Some(base) = &self.baseline {
+            header.push_str(&format!(" since={base}"));
+        }
+        let mut lines = vec![header];
+        for e in &self.elements {
+            let label = serde_json::Value::String(e.label().to_owned());
+            let mut line = format!("{} {} {label}", e.id, e.class);
+            if let Some(window) = &e.window_bundle {
+                line.push_str(&format!(" @{window}"));
+            }
+            lines.push(line);
+        }
+        if !self.removed.is_empty() {
+            lines.push(format!("removed {}", self.removed.join(" ")));
+        }
+        if let Some(hint) = self.hint {
+            lines.push(hint.into());
+        }
+        lines.join("\n")
+    }
+
     pub fn compact(&self) -> String {
         let mut lines = vec![format!("snapshot={}", self.snapshot)];
         if let Some(app) = &self.bundle {
@@ -145,59 +281,44 @@ impl Session {
         dev: &dyn Device,
         since: Option<&str>,
     ) -> Result<ScreenRead, HmError> {
+        self.read_matching(dev, since, None)
+    }
+
+    pub fn read_matching(
+        &mut self,
+        dev: &dyn Device,
+        since: Option<&str>,
+        query: Option<&str>,
+    ) -> Result<ScreenRead, HmError> {
+        if query.is_some_and(|q| q.trim().is_empty()) {
+            return Err(HmError::invalid_action(
+                "query 不能为空。",
+                "省略 query 可读取全部控件。",
+            ));
+        }
         let layout = dev.layout()?;
-        let base = since
-            .and_then(|id| self.get(id))
-            .filter(|s| s.bundle == layout.bundle && s.screen == layout.screen);
-        let element_count = layout.elements.len();
-        let (elements, removed) = match base {
-            None => (layout.elements.clone(), vec![]),
-            Some(old) => {
-                let before: BTreeMap<_, _> = old.elements.iter().map(|e| (&e.id, e)).collect();
-                let after: std::collections::BTreeSet<_> =
-                    layout.elements.iter().map(|e| &e.id).collect();
-                let changed = layout
-                    .elements
-                    .iter()
-                    .filter(|e| before.get(&e.id).copied() != Some(e))
-                    .cloned()
-                    .collect();
-                let removed = old
-                    .elements
-                    .iter()
-                    .filter(|e| !after.contains(&e.id))
-                    .map(|e| e.id.clone())
-                    .collect();
-                (changed, removed)
-            }
-        };
-        let mut read = ScreenRead {
-            snapshot: String::new(),
-            bundle: layout.bundle.clone(),
-            screen: layout.screen,
-            element_count,
-            baseline: base.map(|s| s.id.clone()),
-            elements,
-            removed,
-            hint: layout
-                .screen
-                .filter(|&(_, h)| {
-                    h > 0
-                        && layout
-                            .elements
-                            .iter()
-                            .filter(|e| {
-                                let y = e.center().1;
-                                !e.label().is_empty() && y > h / 12 && y < h - h / 12
-                            })
-                            .take(2)
-                            .count()
-                            < 2
-                })
-                .map(|_| "页面可读标签较少，可用 hmos screenshot 查看。"),
-        };
+        let mut read = ScreenRead::project(
+            &layout.bundle,
+            layout.screen,
+            &layout.elements,
+            since.and_then(|id| self.get(id)),
+            query,
+        );
         read.snapshot = self.register(layout);
         Ok(read)
+    }
+
+    pub fn observation_since(&self, id: &str, since: Option<&str>) -> Option<ScreenRead> {
+        let now = self.get(id)?;
+        let mut read = ScreenRead::project(
+            &now.bundle,
+            now.screen,
+            &now.elements,
+            since.and_then(|id| self.get(id)),
+            None,
+        );
+        read.snapshot = now.id.clone();
+        Some(read)
     }
 
     pub fn get(&self, id: &str) -> Option<&Snapshot> {
@@ -260,8 +381,18 @@ impl Session {
     pub fn observe_layout(&mut self, layout: Layout, old: &[Element]) -> Observation {
         let new_keys: Vec<String> = layout.elements.iter().map(anchor_key).collect();
         let old_keys: Vec<String> = old.iter().map(anchor_key).collect();
-        let added = new_keys.iter().filter(|k| !old_keys.contains(k)).cloned().collect();
-        let removed = old_keys.iter().filter(|k| !new_keys.contains(k)).cloned().collect();
+        let before: std::collections::HashSet<_> = old_keys.iter().collect();
+        let after: std::collections::HashSet<_> = new_keys.iter().collect();
+        let added = new_keys
+            .iter()
+            .filter(|k| !before.contains(*k))
+            .cloned()
+            .collect();
+        let removed = old_keys
+            .iter()
+            .filter(|k| !after.contains(*k))
+            .cloned()
+            .collect();
         let bundle = layout.bundle.clone();
         let element_count = layout.elements.len();
         let elements = layout.elements.clone();
@@ -281,6 +412,7 @@ pub fn find_anchor<'a>(els: &'a [Element], target: &Element) -> Option<&'a Eleme
     }
     let mut matches = els.iter().filter(|e| {
         e.class == target.class
+            && e.window_bundle == target.window_bundle
             && e.text == target.text
             && e.hint == target.hint
             && (target.description.is_empty() || e.description == target.description)
@@ -329,6 +461,31 @@ mod tests {
         assert!(s.get("s1").is_none());
         assert!(s.get("s3").is_some());
         assert_eq!(s.latest().unwrap().id, "s3");
+    }
+
+    #[test]
+    fn filtered_deltas_keep_screen_ids_and_remove_rows_that_stop_matching() {
+        use crate::device::fake::FakeDevice;
+        let mut name = el("e2", "Text", "诛仙 最终季", (0, 20, 50, 40));
+        let first = layout(
+            "video",
+            vec![el("e1", "Text", "首页", (0, 0, 50, 20)), name.clone()],
+        );
+        name.text = "其他节目".into();
+        let second = layout("video", vec![first.elements[0].clone(), name]);
+        let dev = FakeDevice::new(vec![first, second]);
+        let mut sess = Session::new("fixture", None);
+        let full = sess.read_matching(&dev, None, Some("诛仙")).unwrap();
+        assert_eq!(
+            full.brief()["rows"],
+            serde_json::json!([["e2", "Text", "诛仙 最终季"]])
+        );
+        assert_eq!(sess.get(&full.snapshot).unwrap().elements.len(), 2);
+        let delta = sess
+            .read_matching(&dev, Some(&full.snapshot), Some("诛仙"))
+            .unwrap();
+        assert_eq!(delta.removed, ["e2"]);
+        assert!(delta.elements.is_empty());
     }
 
     #[test]

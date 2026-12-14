@@ -1,7 +1,7 @@
 #!/bin/sh
 set -eu
 
-version=v0.2.0-preview.1
+version=v0.2.0-preview.3
 bin_dir=$HOME/.local/bin
 data_dir=${XDG_DATA_HOME:-$HOME/.local/share}/harmonyos-use
 client=

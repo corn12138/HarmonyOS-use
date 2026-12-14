@@ -46,4 +46,4 @@
 
 **验收**：典型 4 步导航 + 查日志的 MCP 文本返回 ≤ 2KB 级别（待接入真机后以实测为准）。
 
-当前 CLI 与 MCP 的实际命令集以 `hmos capabilities` 和 MCP `tools/list` 为准。当前版本公开 17 个 MCP 工具，包含应用发现、截图与 Flow 管理。上面的 7 个高频工具是最初定义的产品目标。[当前接口](../README.md#mcp-接入)
+当前 CLI 与 MCP 的实际命令集以 `hmos capabilities` 和 MCP `tools/list` 为准。公开预览版 1 提供 17 个 MCP 工具，源码开发版 3 提供 19 个。上面的 7 个高频工具是最初定义的产品目标。[当前接口](../README.md#mcp-接入)

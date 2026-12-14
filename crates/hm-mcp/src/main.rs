@@ -19,6 +19,7 @@ fn main() {
         std::env::var("HMOS_OWNER").unwrap_or_else(|_| format!("mcp-{}", std::process::id()));
     let target = std::env::var("HMOS_TARGET").ok();
     let session = Arc::new(Mutex::new(Session::new(&owner, target.as_deref())));
+    let mut visual = hm_core::visual::VisualSession::default();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -36,7 +37,7 @@ fn main() {
             continue;
         }
         let params = req.get("params").cloned().unwrap_or(Value::Null);
-        let resp = match dispatch(method, &params, &session) {
+        let resp = match dispatch(method, &params, &session, &mut visual) {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
         };
@@ -47,7 +48,12 @@ fn main() {
     let _ = tool_release(&session);
 }
 
-fn dispatch(method: &str, params: &Value, session: &Arc<Mutex<Session>>) -> Result<Value, Value> {
+fn dispatch(
+    method: &str,
+    params: &Value,
+    session: &Arc<Mutex<Session>>,
+    visual: &mut hm_core::visual::VisualSession,
+) -> Result<Value, Value> {
     Ok(match method {
         "initialize" => json!({
             "protocolVersion": match params["protocolVersion"].as_str() { Some("2024-11-05") => "2024-11-05", Some("2025-03-26") => "2025-03-26", _ => "2025-06-18" },
@@ -56,12 +62,16 @@ fn dispatch(method: &str, params: &Value, session: &Arc<Mutex<Session>>) -> Resu
         }),
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tool_defs() }),
-        "tools/call" => call_tool(params, session),
+        "tools/call" => call_tool(params, session, visual),
         other => return Err(json!({ "code": -32601, "message": format!("未知方法 {other}") })),
     })
 }
 
-fn call_tool(params: &Value, session: &Arc<Mutex<Session>>) -> Value {
+fn call_tool(
+    params: &Value,
+    session: &Arc<Mutex<Session>>,
+    visual: &mut hm_core::visual::VisualSession,
+) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return tool_error("缺少工具名");
     };
@@ -74,6 +84,8 @@ fn call_tool(params: &Value, session: &Arc<Mutex<Session>>) -> Value {
         }
         "hm_apps" | "hm_app_info" => tool_apps(name, &args, session),
         "hm_elements" => tool_elements(&args, session),
+        "hm_read_text" => tool_read_text(&args, session),
+        "hm_visual" => tool_visual(&args, session, visual),
         "hm_run_steps" => tool_run_steps(&args, session),
         "hm_screenshot" => tool_screenshot(&args, session),
         "hm_debug_logs" => tool_debug_logs(&args, session).map(text_result),
@@ -84,7 +96,10 @@ fn call_tool(params: &Value, session: &Arc<Mutex<Session>>) -> Value {
         "hm_flow_run" => tool_flow_run(&args, session).map(text_result),
         "hm_flow_draft" => tool_flow_draft(&args, session).map(text_result),
         "hm_flow_publish" => tool_flow_publish(&args).map(text_result),
-        "hm_release" => tool_release(session).map(text_result),
+        "hm_release" => {
+            visual.clear();
+            tool_release(session).map(text_result)
+        }
         other => return tool_error(&format!("未知工具 {other}")),
     };
     match result {
@@ -142,11 +157,42 @@ fn tool_apps(name: &str, args: &Value, session: &Arc<Mutex<Session>>) -> Result<
 }
 
 fn tool_elements(args: &Value, session: &Arc<Mutex<Session>>) -> Result<Value, HmError> {
+    let brief = args
+        .get("brief")
+        .map(|v| {
+            v.as_bool()
+                .ok_or_else(|| HmError::invalid_action("brief 需要布尔值。", ""))
+        })
+        .transpose()?
+        .unwrap_or(false);
+    let query = args
+        .get("query")
+        .map(|v| {
+            v.as_str()
+                .ok_or_else(|| HmError::invalid_action("query 需要字符串。", ""))
+        })
+        .transpose()?;
     let hdc = Hdc::detect()?;
     let mut sess = session.lock().unwrap();
     let dev = device_for(&hdc, &mut sess)?;
-    let read = sess.read_since(&dev, args["since"].as_str())?;
-    Ok(structured(read.compact(), json!(read), true))
+    let read = sess.read_matching(&dev, args["since"].as_str(), query)?;
+    if brief {
+        Ok(text_result(read.brief_text()))
+    } else {
+        Ok(structured(read.compact(), json!(read), true))
+    }
+}
+
+fn tool_read_text(args: &Value, session: &Arc<Mutex<Session>>) -> Result<Value, HmError> {
+    let options: hm_core::read_text::TextOptions =
+        serde_json::from_value(args.clone()).map_err(HmError::from_json)?;
+    options.validate()?;
+    let hdc = Hdc::detect()?;
+    let dev = device_for(&hdc, &mut session.lock().unwrap())?;
+    let read = hm_core::read_text::read(&options, || dev.capture_png())?;
+    Ok(text_result(
+        serde_json::to_string(&read).map_err(HmError::from_json)?,
+    ))
 }
 
 fn tool_run_steps(args: &Value, session: &Arc<Mutex<Session>>) -> Result<Value, HmError> {
@@ -166,7 +212,13 @@ fn tool_run_steps(args: &Value, session: &Arc<Mutex<Session>>) -> Result<Value, 
         &sess.owner,
         report.steps.iter().filter_map(|s| s.replay.as_ref()),
     );
-    Ok(structured(report.compact(), json!(report), report.ok))
+    if options.brief {
+        Ok(
+            json!({"content":[{"type":"text","text":report.brief_text(&sess)}],"isError":!report.ok}),
+        )
+    } else {
+        Ok(structured(report.compact(), json!(report), report.ok))
+    }
 }
 
 fn tool_screenshot(args: &Value, session: &Arc<Mutex<Session>>) -> Result<Value, HmError> {
@@ -209,6 +261,39 @@ fn tool_screenshot(args: &Value, session: &Arc<Mutex<Session>>) -> Result<Value,
     content.push(json!({"type":"image","mimeType":"image/png",
         "data":base64::engine::general_purpose::STANDARD.encode(&png)}));
     Ok(json!({"content":content,"isError":false}))
+}
+
+fn tool_visual(
+    args: &Value,
+    session: &Arc<Mutex<Session>>,
+    visual: &mut hm_core::visual::VisualSession,
+) -> Result<Value, HmError> {
+    use base64::Engine;
+    let request = serde_json::from_value(args.clone()).map_err(HmError::from_json)?;
+    let hdc = Hdc::detect()?;
+    let mut sess = session.lock().unwrap();
+    let dev = device_for(&hdc, &mut sess)?;
+    let target = dev.target.as_deref().ok_or_else(HmError::no_device)?;
+    let mut try_native = true;
+    let report = visual.run(
+        target,
+        &request,
+        || dev.visual_frame(&mut try_native),
+        || sess.guard_lease(),
+        |x, y| dev.click(x, y),
+    )?;
+    let text = serde_json::to_string(&report).map_err(HmError::from_json)?;
+    let mut content = vec![json!({"type":"text","text":text})];
+    if let Some(frame) = visual.image() {
+        match frame.jpeg() {
+            Ok(bytes) => content.push(json!({
+                "type":"image", "mimeType":"image/jpeg",
+                "data":base64::engine::general_purpose::STANDARD.encode(bytes)
+            })),
+            Err(e) => content.push(json!({"type":"text","text":e.headline})),
+        }
+    }
+    Ok(json!({"content":content,"isError":report.stop.is_some()}))
 }
 
 fn tool_debug_logs(args: &Value, session: &Arc<Mutex<Session>>) -> Result<String, HmError> {
@@ -425,6 +510,10 @@ const RUN_STEPS_DESC: &str = "批量执行交互、导航、应用启停和条�
 导航后用 wait_for 等 app 或 label，而不是固定等待。首个失败即停；retry_safe=false 时按 resume 提示续跑，绝不整批重放。\
 字段详情见 hm_capabilities。";
 
+fn pixel_box_schema() -> Value {
+    json!({"type":"array","minItems":4,"maxItems":4,"items":{"type":"integer","minimum":0}})
+}
+
 fn tool_defs() -> Value {
     let obj = |name: &str, desc: &str, schema: Value| json!({ "name": name, "description": desc, "inputSchema": schema });
     json!([
@@ -432,10 +521,18 @@ fn tool_defs() -> Value {
         obj("hm_capabilities", "列出全部动作类型与字段（action_schema）", json!({"type":"object","properties":{}})),
         obj("hm_apps", "查找已安装的包名", json!({"type":"object","properties":{"filter":{"type":"string"}}})),
         obj("hm_app_info", "查询安装版本和启动入口，省略 bundle 时查询前台应用", json!({"type":"object","properties":{"bundle":{"type":"string"}}})),
-        obj("hm_elements", "读取完整或相对 since 快照的增量元素", json!({"type":"object","properties":{"since":{"type":"string"}}})) ,
+        obj("hm_elements", "读屏。AI 优先 brief=true，只返回 [ID,类型,标签]。query 筛选，since 读取相同筛选条件的变化。", json!({"type":"object","properties":{"since":{"type":"string"},"query":{"type":"string","minLength":1},"brief":{"type":"boolean"}}})),
+        obj("hm_visual","自绘界面连续点击。先 {} 返回 JPEG 和 frame。把同一画面中已能决定的独立目标一次提交，用预览图像素框 [左,上,右,下]。guard 选本页固定图标，targets 紧框可点击且点击后外观会变化的区域。每步只点一次，出现漂移就停。",json!({
+            "type":"object","additionalProperties":false,"properties":{
+            "frame":{"type":"string"},"guard":pixel_box_schema(),"targets":{"type":"array","minItems":1,"maxItems":12,"items":pixel_box_schema()}}})),
+        obj("hm_read_text", "自绘页本地 OCR，只返回文字、置信度和原屏像素框。crop 为原屏 x,y,w,h 比例；核对输入时只框输入栏。", json!({"type":"object","additionalProperties":false,"properties":{
+            "crop":{"type":"array","items":{"type":"number","minimum":0,"maximum":1},"minItems":4,"maxItems":4},
+            "query":{"type":"string","minLength":1},"exact":{"type":"boolean"},
+            "min_confidence":{"type":"number","minimum":0,"maximum":1},
+            "wait_ms":{"type":"integer","minimum":0,"maximum":30000}}})),
         obj("hm_run_steps", RUN_STEPS_DESC, json!({
             "type":"object",
-            "properties":{"observe":{"type":"boolean"},"settle_ms":{"type":"integer","minimum":0,"maximum":10000},
+            "properties":{"brief":{"type":"boolean","description":"AI 优先启用，返回变更行及失败恢复信息"},"observe":{"type":"boolean"},"settle_ms":{"type":"integer","minimum":0,"maximum":10000},
                           "steps":{"type":"array","minItems":1,"maxItems":32,"items":{
                 "type":"object",
                 "properties":{"type":{"type":"string","enum": action::ACTIONS.iter().map(|a| a.name).collect::<Vec<_>>()}},

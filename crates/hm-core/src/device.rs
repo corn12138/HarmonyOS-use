@@ -77,6 +77,7 @@ pub mod fake {
             hint: String::new(),
             description: String::new(),
             identifier: String::new(),
+            window_bundle: None,
             bounds,
             clickable: true,
             scrollable: false,

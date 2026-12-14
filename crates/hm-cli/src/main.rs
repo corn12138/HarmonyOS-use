@@ -48,6 +48,33 @@ enum Cmd {
         /// 只返回与这个快照相比有变动的行；快照过期时返回完整结果。
         #[arg(long)]
         since: Option<String>,
+        /// 按文字、提示、标识或控件类型筛选。元素 ID 保留在原快照中。
+        #[arg(long)]
+        query: Option<String>,
+        /// 只返回快照、控件 ID、类型和标签等摘要。
+        #[arg(long)]
+        brief: bool,
+    },
+    /// 从当前手机画面读取文字及位置。传 --image 可离线识别 PNG。
+    ReadText {
+        /// 识别区域相对原屏的左、上、宽、高比例，例如 0.1,0.05,0.6,0.08。
+        #[arg(long, value_parser = parse_crop)]
+        crop: Option<[f64; 4]>,
+        /// 仅返回含此文本的行。省略时返回区域内所有识别行。
+        #[arg(long)]
+        query: Option<String>,
+        /// 要求整行与 query 一致。
+        #[arg(long)]
+        exact: bool,
+        /// 返回结果所需的最低 OCR 置信度，取值为 0 到 1。
+        #[arg(long, default_value_t = 0.0)]
+        min_confidence: f64,
+        /// 在此毫秒数内继续采样，直到匹配 query。上限 30000。
+        #[arg(long, default_value_t = 0)]
+        wait_ms: u64,
+        /// 从本机 PNG 读取一次，手机可以保持断开。
+        #[arg(long)]
+        image: Option<std::path::PathBuf>,
     },
     /// 查询已安装的应用包名。
     Apps {
@@ -239,6 +266,7 @@ fn run(cli: &mut Cli) -> Result<String, HmError> {
     cli.target = cli.target.take().or_else(|| std::env::var("HMOS_TARGET").ok());
     let needs_target = match &cli.cmd {
         Cmd::Doctor | Cmd::Capabilities | Cmd::Setup { .. } => false,
+        Cmd::ReadText { image, .. } => image.is_none(),
         Cmd::Flow { action } => matches!(action, FlowAction::Run { dry_run: false, .. }),
         Cmd::Lease { .. } => cli.target.is_none(),
         _ => true,
@@ -256,14 +284,55 @@ fn run(cli: &mut Cli) -> Result<String, HmError> {
                 Ok(report.render())
             }
         }
-        Cmd::Elements { since } => with_session(cli, |sess, dev| {
-            let read = sess.read_since(dev, since.as_deref())?;
-            if cli.json {
+        Cmd::Elements {
+            since,
+            query,
+            brief,
+        } => with_session(cli, |sess, dev| {
+            let read = sess.read_matching(dev, since.as_deref(), query.as_deref())?;
+            if *brief {
+                Ok(if cli.json {
+                    read.brief().to_string()
+                } else {
+                    read.brief_text()
+                })
+            } else if cli.json {
                 serde_json::to_string(&read).map_err(HmError::from_json)
             } else {
                 Ok(read.compact())
             }
         }),
+        Cmd::ReadText {
+            crop,
+            query,
+            exact,
+            min_confidence,
+            wait_ms,
+            image,
+        } => {
+            let opts = hm_core::read_text::TextOptions {
+                crop: *crop,
+                query: query.clone(),
+                exact: *exact,
+                min_confidence: *min_confidence,
+                wait_ms: *wait_ms,
+            };
+            opts.validate()?;
+            let result = if let Some(path) = image {
+                if *wait_ms != 0 {
+                    return Err(HmError::invalid_action(
+                        "--image 只识别静态图片。",
+                        "移除 --wait-ms。",
+                    ));
+                }
+                hm_core::read_text::read(&opts, || std::fs::read(path).map_err(HmError::from_io))?
+            } else {
+                let hdc = Hdc::detect()?;
+                let dev = UiDriver::new(&hdc, cli.target.as_deref());
+                hm_core::read_text::read(&opts, || dev.capture_png())?
+            };
+            serde_json::to_string(&result).map_err(HmError::from_json)
+        }
         Cmd::Restart { bundle, ability } => run_steps(
             cli,
             &[
@@ -605,7 +674,13 @@ fn run_steps_configured(
             report.steps.iter().filter_map(|s| s.replay.as_ref()),
         );
         failed = !report.ok;
-        if cli.json {
+        if options.brief {
+            Ok(if cli.json {
+                report.brief(sess).to_string()
+            } else {
+                report.brief_text(sess)
+            })
+        } else if cli.json {
             serde_json::to_string_pretty(&report).map_err(HmError::from_json)
         } else {
             Ok(report.compact())

@@ -230,8 +230,11 @@ pub fn action_schema() -> Value {
 
 pub fn capabilities() -> Value {
     serde_json::json!({"action_schema": action_schema(), "max_batch_steps": MAX_BATCH_STEPS,
-        "batch_options": {"observe":true,"settle_ms":{"default":0,"max":crate::batch::MAX_SETTLE_MS}},
-        "elements":{"since":true,"geometry":true,"accessibility_labels":true},
+        "batch_options": {"observe":true,"brief":false,"settle_ms":{"default":0,"max":crate::batch::MAX_SETTLE_MS}},
+        "elements":{"since":true,"query":true,"brief":true,"geometry":true,"accessibility_labels":true},
+        "visual":{"tool":"hm_visual","coordinates":"preview pixel boxes [left,top,right,bottom]","max_targets":crate::visual::MAX_TARGETS},
+        "read_text":{"source":"local_ocr","crop":"normalized x,y,width,height","bounds":"full-screen pixels",
+            "query":true,"exact":true,"min_confidence":true,"max_wait_ms":30000},
         "apps":{"list":true,"info":true,"resolve_main_ability":true}})
 }
 

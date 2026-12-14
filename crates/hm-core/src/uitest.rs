@@ -20,6 +20,9 @@ pub struct Element {
     pub description: String,
     #[serde(default, skip_serializing_if = "String::is_empty")]
     pub identifier: String,
+    /// 布局可同时包含输入法、状态栏等窗口。只额外记录已知属于其他包的行。
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub window_bundle: Option<String>,
     /// 解析后的 bounds：(x1, y1, x2, y2)。
     pub bounds: (i32, i32, i32, i32),
     pub clickable: bool,
@@ -82,12 +85,12 @@ pub fn parse_layout_full(raw: &str) -> Layout {
         if let Ok(doc) = roxmltree::Document::parse(raw) {
             let root = doc.root_element();
             let viewport = screen_bounds(root.attribute("bounds"), &mut layout);
-            walk_xml(root, viewport, &mut layout);
+            walk_xml(root, viewport, None, &mut layout);
         }
     } else if let Ok(root) = serde_json::from_str::<serde_json::Value>(raw) {
         let attrs = root.get("attributes").unwrap_or(&root);
         let viewport = screen_bounds(attrs["bounds"].as_str(), &mut layout);
-        walk_json(&root, viewport, &mut layout);
+        walk_json(&root, viewport, None, &mut layout);
     }
     layout
 }
@@ -106,17 +109,37 @@ fn screen_bounds(raw: Option<&str>, layout: &mut Layout) -> Option<Bounds> {
     Some((x1, y1, x2, y2))
 }
 
-fn walk_xml(node: roxmltree::Node, viewport: Option<Bounds>, layout: &mut Layout) {
+fn walk_xml(
+    node: roxmltree::Node,
+    viewport: Option<Bounds>,
+    parent_bundle: Option<&str>,
+    layout: &mut Layout,
+) {
     if !node.is_element() || node.attribute("visible") == Some("false") {
         return;
     }
-    read_node(|key| node.attribute(key), node.tag_name().name(), viewport, layout);
+    let bundle = node
+        .attribute("bundleName")
+        .filter(|s| !s.is_empty())
+        .or(parent_bundle);
+    read_node(
+        |key| node.attribute(key),
+        node.tag_name().name(),
+        viewport,
+        bundle,
+        layout,
+    );
     for child in node.children().filter(|c| c.is_element()) {
-        walk_xml(child, viewport, layout);
+        walk_xml(child, viewport, bundle, layout);
     }
 }
 
-fn walk_json(node: &serde_json::Value, viewport: Option<Bounds>, layout: &mut Layout) {
+fn walk_json(
+    node: &serde_json::Value,
+    viewport: Option<Bounds>,
+    parent_bundle: Option<&str>,
+    layout: &mut Layout,
+) {
     let attrs = node.get("attributes").unwrap_or(node);
     let get = |key: &str| match attrs.get(key)? {
         serde_json::Value::String(s) => Some(s.as_str()),
@@ -127,10 +150,13 @@ fn walk_json(node: &serde_json::Value, viewport: Option<Bounds>, layout: &mut La
     if get("visible") == Some("false") {
         return;
     }
-    read_node(get, "Node", viewport, layout);
+    let bundle = get("bundleName")
+        .filter(|s| !s.is_empty())
+        .or(parent_bundle);
+    read_node(get, "Node", viewport, bundle, layout);
     if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
         for child in children {
-            walk_json(child, viewport, layout);
+            walk_json(child, viewport, bundle, layout);
         }
     }
 }
@@ -139,13 +165,14 @@ fn read_node<'a>(
     get: impl Fn(&str) -> Option<&'a str>,
     default_class: &str,
     viewport: Option<Bounds>,
+    bundle: Option<&str>,
     layout: &mut Layout,
 ) {
     let attr = |names: &[&str]| {
         names.iter().find_map(|k| get(k).filter(|s| !s.trim().is_empty())).unwrap_or("")
     };
     if layout.bundle.is_none() {
-        layout.bundle = get("bundleName").filter(|s| !s.is_empty()).map(str::to_owned);
+        layout.bundle = bundle.map(str::to_owned);
     }
     let Some(mut bounds) = get("bounds").and_then(parse_bounds) else { return };
     if let Some((left, top, right, bottom)) = viewport {
@@ -180,6 +207,9 @@ fn read_node<'a>(
         hint: hint.into(),
         description: description.into(),
         identifier: identifier.into(),
+        window_bundle: bundle
+            .filter(|name| Some(*name) != layout.bundle.as_deref())
+            .map(str::to_owned),
         bounds,
         clickable,
         scrollable,

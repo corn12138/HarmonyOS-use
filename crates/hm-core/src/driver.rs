@@ -115,20 +115,42 @@ impl<'a> UiDriver<'a> {
         options: crate::screenshot::ScreenshotOptions,
     ) -> Result<Vec<u8>, HmError> {
         options.validate()?;
+        options.render(self.capture_png()?)
+    }
+
+    pub fn capture_png(&self) -> Result<Vec<u8>, HmError> {
+        self.capture_file("uitest screenCap -p", ".png")
+    }
+
+    pub fn visual_frame(&self, try_native: &mut bool) -> Result<crate::visual::Frame, HmError> {
+        // snapshot_display 在设备上编码 JPEG。旧系统缺少此命令时，沿用已验证的 PNG 截屏路径。
+        if *try_native {
+            let native = self.capture_file("snapshot_display -f", ".jpeg")
+                .and_then(|bytes| crate::visual::Frame::decode(&bytes));
+            if let Ok(frame) = native {
+                return Ok(frame);
+            }
+        }
+        let frame = crate::visual::Frame::decode(&self.capture_png()?)?;
+        *try_native = false;
+        Ok(frame)
+    }
+
+    fn capture_file(&self, command: &str, suffix: &str) -> Result<Vec<u8>, HmError> {
         let temp = tempfile::Builder::new()
             .prefix("hmos-")
-            .suffix(".png")
+            .suffix(suffix)
             .tempfile()
             .map_err(HmError::from_io)?;
         // 文件名由宿主机随机创建；并发截图及失败重试都不会读取上一次的图片。
         let filename = temp.path().file_name().unwrap().to_string_lossy();
         let remote = format!("/data/local/tmp/{filename}");
-        let received = self.sh(&format!("uitest screenCap -p {remote}")).and_then(|_| {
+        let received = self.sh(&format!("{command} {remote}")).and_then(|_| {
             self.hdc.file_recv(self.target.as_deref(), &remote, &temp.path().to_string_lossy())
         });
         let _ = self.sh(&format!("rm -f {remote}"));
         received?;
-        options.render(std::fs::read(temp.path()).map_err(HmError::from_io)?)
+        std::fs::read(temp.path()).map_err(HmError::from_io)
     }
 }
 

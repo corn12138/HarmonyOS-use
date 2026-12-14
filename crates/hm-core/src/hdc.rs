@@ -215,17 +215,44 @@ pub(crate) fn select_target(all: &[TargetInfo], serial: Option<&str>) -> Result<
 }
 
 fn probe(path: &Path) -> Option<Hdc> {
-    if path.components().count() > 1 && !path.is_file() {
-        return None;
+    // 只复用已验证的宿主机程序版本。设备列表和 UI 仍在每次请求时读取。
+    static LAST: std::sync::Mutex<Option<(Hdc, std::time::SystemTime, u64)>> =
+        std::sync::Mutex::new(None);
+    let stamp = if path.is_absolute() {
+        let meta = path.metadata().ok()?;
+        if !meta.is_file() {
+            return None;
+        }
+        meta.modified().ok().map(|mtime| (mtime, meta.len()))
+    } else {
+        if path.components().count() > 1 && !path.is_file() {
+            return None;
+        }
+        None
+    };
+    if let Some((mtime, len)) = stamp {
+        if let Some((last, _, _)) = LAST
+            .lock()
+            .unwrap_or_else(std::sync::PoisonError::into_inner)
+            .as_ref()
+            .filter(|(h, time, size)| h.path == path && *time == mtime && *size == len)
+        {
+            return Some(last.clone());
+        }
     }
     let out = bounded_output(Command::new(path).arg("version"), Duration::from_secs(3)).ok()?;
-    out.status.success().then(|| Hdc {
+    let hdc = out.status.success().then(|| Hdc {
         path: path.to_owned(),
         version: String::from_utf8_lossy(&out.stdout).trim().to_owned(),
-    })
+    })?;
+    if let Some((mtime, len)) = stamp {
+        *LAST.lock().unwrap_or_else(std::sync::PoisonError::into_inner) =
+            Some((hdc.clone(), mtime, len));
+    }
+    Some(hdc)
 }
 
-fn bounded_output(command: &mut Command, timeout: Duration) -> io::Result<Output> {
+pub(crate) fn bounded_output(command: &mut Command, timeout: Duration) -> io::Result<Output> {
     // 完整布局可能超过管道容量。匿名文件允许子进程持续输出，也便于断线时结束等待。
     let mut stdout = tempfile::tempfile()?;
     let mut stderr = tempfile::tempfile()?;
@@ -243,7 +270,10 @@ fn bounded_output(command: &mut Command, timeout: Duration) -> io::Result<Output
         if remaining.is_zero() {
             let _ = child.kill();
             let _ = child.wait();
-            return Err(io::Error::new(io::ErrorKind::TimedOut, "hdc deadline exceeded"));
+            return Err(io::Error::new(
+                io::ErrorKind::TimedOut,
+                "child process deadline exceeded",
+            ));
         }
         std::thread::sleep(remaining.min(Duration::from_millis(10)));
     };

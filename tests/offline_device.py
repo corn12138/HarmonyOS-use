@@ -79,11 +79,19 @@ def fake_hdc(args):
         subprocess.run(["/bin/sh", "-c", command], check=True)
         return
     fields = shlex.split(command)
+    if fields[:2] == ["snapshot_display", "-f"]:
+        source = os.environ.get("FAKE_NATIVE_SCREEN")
+        if source:
+            (work / "remote" / Path(fields[2]).name).write_bytes(Path(source).read_bytes())
+        else:
+            print("[Fail] snapshot_display unavailable")
+        return
     if fields[:3] == ["uitest", "screenCap", "-p"]:
-        (work / "remote" / Path(fields[3]).name).write_bytes(sample_png())
+        image = os.environ.get("FAKE_SCREEN_IMAGE")
+        (work / "remote" / Path(fields[3]).name).write_bytes(Path(image).read_bytes() if image else sample_png())
         return
     if fields[:2] == ["rm", "-f"]:
-        (work / "remote" / Path(fields[2]).name).unlink()
+        (work / "remote" / Path(fields[2]).name).unlink(missing_ok=True)
         return
     if fields == ["bm", "dump", "-a"]:
         print(f"ID: 100:\n  {APP}\n  example.settings")
@@ -136,7 +144,7 @@ def run(binary_dir, work):
                HMOS_USE_HOME=str(work / "sessions"), HOME=str(work), PATH=f"{work}:/usr/bin:/bin")
     for key in ("HMOS_TARGET", "HMOS_OWNER", "HMOS_USE_FLOWS_DIR", "HMOS_USE_FLOWS_REPO", "GIT_CONFIG_COUNT",
                 "FAKE_READ_FAILURE", "FAKE_SEND_FAILURE", "FAKE_TARGETS", "FAKE_INPUT_ERROR",
-                "FAKE_DROP_TEXT", "FAKE_LAUNCH_FAILURE"):
+                "FAKE_DROP_TEXT", "FAKE_LAUNCH_FAILURE", "FAKE_SCREEN_IMAGE"):
         env.pop(key, None)
     env.update(GIT_CONFIG_NOSYSTEM="1", GIT_CONFIG_GLOBAL=os.devnull)
     (work / "remote").mkdir()
@@ -344,7 +352,50 @@ def run(binary_dir, work):
         process.stdin.close()
         assert process.wait(timeout=5) == 0
     assert mutations.read_bytes() == before
+    (work / "target-list").unlink()
     print("PASS MCP status pins the observed phone across a USB device replacement")
+
+    image = ROOT / "tests/fixtures/sparse-input.png"
+    native = work / "native-image.jpeg"
+    preview = request(1, "tools/call", name="hm_visual", arguments={}) + "\n"
+    for source in [image, native]:
+        visual_env = dict(env, FAKE_SCREEN_IMAGE=str(image))
+        if source == native:
+            visual_env["FAKE_NATIVE_SCREEN"] = str(native)
+        p = subprocess.run([str(binary_dir / "hm-mcp")], input=preview, env=visual_env,
+                           cwd=work, capture_output=True, text=True, timeout=10, check=True)
+        result = json.loads(p.stdout)["result"]
+        metadata, picture = result["content"]
+        observation = json.loads(metadata["text"])
+        assert not result["isError"] and observation["frame"]
+        assert observation["screen"] == observation["preview"] == [460, 250]
+        assert observation["device_image_bytes"] == source.stat().st_size
+        assert picture["mimeType"] == "image/jpeg"
+        data = base64.b64decode(picture["data"])
+        assert data.startswith(b"\xff\xd8") and data.endswith(b"\xff\xd9")
+        if source == image:
+            native.write_bytes(data)
+    assert mutations.read_bytes() == before and not list((work / "remote").iterdir())
+    print("PASS MCP visual preview on native JPEG and PNG fallback, geometry, clean device storage")
+
+    if sys.platform == "darwin":
+        # 图上只有候选区显示片名，顶部输入框仍是提示语。候选词不能通过输入框的精确回读。
+        image = ROOT / "tests/fixtures/sparse-input.png"
+        explicit = {"query":"诛仙","exact":True,"min_confidence":0.5}
+        calls = [request(1,"tools/call",name="hm_read_text",arguments={**explicit,"crop":[0,0,1,0.4]}),
+                 request(2,"tools/call",name="hm_read_text",arguments={**explicit,"crop":[0,0.6,1,0.4]})]
+        p = subprocess.run([str(binary_dir/"hm-mcp")],input="\n".join(calls)+"\n",
+                           env=env|{"FAKE_SCREEN_IMAGE":str(image)},
+                           cwd=work,capture_output=True,text=True,timeout=90,check=True)
+        replies = [json.loads(row)["result"] for row in p.stdout.splitlines()]
+        assert all(not r["isError"] and len(r["content"]) == 1 and r["content"][0]["type"] == "text" for r in replies)
+        empty, candidate = [json.loads(r["content"][0]["text"]) for r in replies]
+        assert not empty["found"] and empty["lines"] == []
+        assert candidate["found"] and candidate["lines"][0]["text"] == "诛仙"
+        bounds = candidate["lines"][0]["bounds"]
+        assert 0 <= bounds[0] < bounds[2] <= 460 and 150 <= bounds[1] < bounds[3] <= 250
+        assert not list((work / "remote").iterdir())
+        print("PASS sparse UI OCR reads within the requested region, returns original screen coordinates and no image payload")
 
 
 if __name__ == "__main__":

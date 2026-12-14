@@ -11,19 +11,19 @@ CLI 与 MCP 共用 Rust 控制内核，通过鸿蒙的 `hdc`、`bm`、`aa` 和 `
 macOS 和 Linux 可以一条命令安装预编译版本并注册 Codex。其他客户端可将末尾参数换成 `claude-code`、`claude-desktop`、`deepseek-harness` 或 `antigravity`。
 
 ~~~sh
-curl -fsSL https://raw.githubusercontent.com/corn12138/HarmonyOS-use/v0.2.0-preview.1/install.sh | sh -s -- --client codex
+curl -fsSL https://raw.githubusercontent.com/corn12138/HarmonyOS-use/v0.2.0-preview.3/install.sh | sh -s -- --client codex
 ~~~
 
 Windows x64 使用 PowerShell。
 
 ~~~powershell
-& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/corn12138/HarmonyOS-use/v0.2.0-preview.1/install.ps1'))) -Client codex
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/corn12138/HarmonyOS-use/v0.2.0-preview.3/install.ps1'))) -Client codex
 ~~~
 
 已安装 Rust 1.89 或更高版本的开发者，也可以从 Git 标签安装相同版本的 CLI 和 MCP。
 
 ```bash
-cargo install --locked --git https://github.com/corn12138/HarmonyOS-use --tag v0.2.0-preview.1 hm-cli hm-mcp
+cargo install --locked --git https://github.com/corn12138/HarmonyOS-use --tag v0.2.0-preview.3 hm-cli hm-mcp
 hmos --version
 hmos setup codex
 ```
@@ -95,18 +95,20 @@ cargo build --release --workspace --locked
 ./target/release/hmos --owner video --json elements
 ```
 
-提交后从当次结果页读取类别、片名及条目信息。运行者可依据页面实际提供的筛选项分别核对电视剧与动漫。该流程的包名、启动入口和首页搜索框已在腾讯视频真机上核实，中文输入、提交与两类结果的回归使用本地模拟设备。
+腾讯视频真机使用预览版 1 搜索过《诛仙》。电视剧筛选返回《青云志》（又名《诛仙》）和《青云志2》，动漫筛选返回《诛仙 最终季》等条目。该机的搜索页使用自绘输入框，内置 Flow 在等待 `TextInput` 时停止。实际搜索通过预览版截图定位，点选输入法候选词，核对输入栏文字后提交。
 
 ## MCP 接入
 
-`hm-mcp` 通过 stdio JSON-RPC 提供 17 个工具。读屏、批次、应用查询和 Flow 报告同时提供紧凑文字与 `structuredContent`。
+`hm-mcp` 通过 stdio JSON-RPC 提供本地工具。当前预览版 `v0.2.0-preview.3` 提供 19 个工具，支持精简读屏、区域 OCR 和自绘界面的连续点击。
 
 | 工具 | 用途 |
 | --- | --- |
 | `hm_status` | hdc/设备/租约状态 + 修复命令 |
 | `hm_capabilities` | 全部动作类型与字段（action_schema） |
 | `hm_apps`、`hm_app_info` | 过滤已安装包名，查看指定应用或前台应用的版本和启动入口 |
-| `hm_elements` | 读屏并登记快照，`since` 返回变化行和已移除的 ID |
+| `hm_elements` | 读屏并登记快照，`since` 返回变化行和已移除的 ID。开发版可用 `query` 筛选，`brief:true` 只发送一份可定位的文字行 |
+| `hm_read_text` | 开发版对自绘界面按区域做本地 OCR，返回文字、置信度和原图像素框，可按关键词等待 |
+| `hm_visual` | 取 JPEG 预览，在同一画面选多个目标。电脑按顺序点击，每步用新图核对，最后回传一张图和逐步耗时 |
 | `hm_run_steps` | 批量执行点击、输入、滑动、导航、应用启停和条件等待，返回逐步结果与末尾观测 |
 | `hm_screenshot` | 返回 PNG 图片，默认同时保存文件。支持 `save:false`、`max_width` 和相对原图的 `crop:[x,y,w,h]` |
 | `hm_debug_logs` | hilog 错误 + faultlog 崩溃栈聚合 |
@@ -196,6 +198,8 @@ python3 tests/offline_device.py target/release
 ```
 
 回归脚本在临时目录启动模拟 hdc，通过发行版 CLI 与 MCP 检查搜索、类别切换、截图、租约、部分执行和 Flow 报告，支持手机离线时运行。
+
+开发版另有可复跑的读屏基准，使用同一组 120 个控件衡量 MCP 文本 token、传输字节、设备读屏次数和耗时。[对照设计与测量方法](docs/DESIGN.md)
 
 ## License
 

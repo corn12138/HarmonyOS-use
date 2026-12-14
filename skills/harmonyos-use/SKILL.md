@@ -11,6 +11,10 @@ description: 用 HarmonyOS-use 驱动鸿蒙真机/模拟器：读屏、防呆点
 
 ## 标准工作流
 
+开发版先用 `hm_elements(brief=true)` 读取带 ID 的语义行。已知要找什么可传 `query`，跟踪变化时保持同一查询并传上次的 `since`。已知多步合为一次 `hm_run_steps(brief=true)`。返回 `sN unchanged` 表示这次已重新读取设备。需要几何或完整属性时使用普通模式。
+
+自绘页面需要连续操作时，用 `hm_visual {}` 取一张 JPEG。要点的目标已经可见、每次点击会改变该处图形时，一次提交这张图的 `frame`、一个保持静止的图标框 `guard`，以及各个目标的紧边框 `targets`。四个数依次为预览图像素的左、上、右、下。电脑逐步核对，给模型回传末帧。若下一步依赖刚揭开的内容，先读返回的图片再决定。看到 `stop` 时检查 `acknowledged`、`changed` 和末帧。断线或失去画面后先重新取图。
+
 ```bash
 # 0. 环境体检（hdc 缺失/未授权/离线都会给出可复制的修复命令）
 hmos doctor
@@ -75,7 +79,7 @@ hmos deploy --project /path/to/app --bundle com.example.app
 1. **先 `elements` 后 `tap`**：元素 ID 只在快照内有效；tap 前工具会重读屏校验锚点，界面漂移直接拒绝（`ui_drifted`），此时重新读屏拿新 ID，不要用旧 ID 重试。
 2. **`outcome: unknown` 禁止重放**：断线、超时返回 `retry_safe: false`，必须先读屏确认状态再决策。
 3. **并发用租约** 不同 CLI 会话使用各自的 `--owner`。变更动作自动取得或续期租约。多台在线设备用 `--target` 或 `HMOS_TARGET` 指定，交还时显式 `lease release`。手机断线后先核实状态。
-4. **默认不截图**：元素树足够判断时不要截图；树无法判断时才 `hmos screenshot`。
+4. **自绘页面** 优先读取语义树。缺少文字时，开发版可用 `hm_read_text` 指定 `crop`、`query`、`exact` 和可选 `wait_ms`。核对输入内容只框输入栏。输入法候选词要在输入栏回读成功后才提交。筛选结果等对应分区标题出现。折叠或旋转后重新确定区域。布局或图标仍需目视时再用 `hm_screenshot`。
 
 ## MCP 工具对照
 
@@ -84,6 +88,8 @@ hmos deploy --project /path/to/app --bundle com.example.app
 | `hmos doctor` | `hm_status` |
 | `hmos apps` / `hmos app-info` | `hm_apps` / `hm_app_info` |
 | `hmos elements --since s1` | `hm_elements`（`since` 可选） |
+| `hmos read-text --query 诛仙` | `hm_read_text`，开发版提供 |
+| 同一 MCP 会话内先取图再连续点击 | `hm_visual`，开发版 3 提供 |
 | `hmos capabilities` | `hm_capabilities` |
 | `hmos act '<json>'` | `hm_run_steps`（失败即停、绝不重放） |
 | `hmos screenshot --max-width 640` | `hm_screenshot`（`save:false` 仅返回图片） |
