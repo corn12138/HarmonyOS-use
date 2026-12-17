@@ -74,6 +74,14 @@ hmos deploy --project /path/to/app --bundle com.example.app
 
 一条命令完成：hvigorw 构建 → hdc 安装 → aa 启动 → 等待首屏 → 聚合 hilog 报错与 faultlog 崩溃栈。失败时首句即结论，附首个编译错误或超时步骤。
 
+### 持续观测和复测
+
+Mac 正在投屏时，`hm_mirror {"op":"status"}` 只返回本机播放统计。观察 `frames` 是否增长和 `last_frame_ms`，帧间隔只能说明预览情况。只在需要重新计量时用 `reset-stats`。用户要求停止投屏时调用 `stop`，再查一次 `status` 确认 `offline`。视频连接与 MCP 租约独立。
+
+诊断用 `hm_diagnose` 的 `start` 指定 `diagnose.version=1` 和目标 `bundle`。需人工或 AI 主动结束时加 `manual_stop:true`。在同一 MCP 连接里，用 `read` 传回 `run_id`、上次的 `next_seq` 作为 `after_seq`，以及 `brief:true`。按 `evidence_seq` 补查单条，结束时调用 `stop`。事件缓冲出现丢失或窗口不符时保留证据缺口。
+
+运行带 `diagnose` 的 `hm_flow_run` 时优先取 `brief:true`。用 `hm_flow_report` 的 `run` 和 `compare_to` 核对基线与复测，检查真实回读、构建变化和环境缺口。只验证了 UI 时，不推断 H5 内部状态或业务写入。详见[诊断示例](../../docs/diagnostics/README.md)。
+
 ## 安全规则（必须遵守）
 
 1. **先 `elements` 后 `tap`**：元素 ID 只在快照内有效；tap 前工具会重读屏校验锚点，界面漂移直接拒绝（`ui_drifted`），此时重新读屏拿新 ID，不要用旧 ID 重试。
@@ -86,6 +94,8 @@ hmos deploy --project /path/to/app --bundle com.example.app
 | CLI | MCP 工具 |
 | --- | --- |
 | `hmos doctor` | `hm_status` |
+| `hmos mirror status` / `reset-stats` / `stop` | `hm_mirror` |
+| 持续诊断（stdio 会话） | `hm_diagnose` |
 | `hmos apps` / `hmos app-info` | `hm_apps` / `hm_app_info` |
 | `hmos elements --since s1` | `hm_elements`（`since` 可选） |
 | `hmos read-text --query 诛仙` | `hm_read_text`，开发版提供 |

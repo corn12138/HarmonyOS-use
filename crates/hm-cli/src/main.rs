@@ -43,6 +43,16 @@ enum Cmd {
     },
     /// 检测 hdc / 设备 / 授权 / uitest，输出可复制的修复命令。
     Doctor,
+    /// 同一台手机优先 USB，拔线后通过已核验的 Wi-Fi 继续连接。
+    Link {
+        #[command(subcommand)]
+        action: LinkAction,
+    },
+    /// 控制本机正在运行的 Mirror Lab 预览，不启动投屏或读取图像。
+    Mirror {
+        #[arg(value_parser = ["status", "reset-stats", "stop"])]
+        op: String,
+    },
     /// 读屏并输出紧凑元素清单（快照按 owner 落盘，供后续 tap/act 引用）。
     Elements {
         /// 只返回与这个快照相比有变动的行；快照过期时返回完整结果。
@@ -110,8 +120,14 @@ enum Cmd {
     },
     /// 聚合 hilog 错误与 faultlog 崩溃栈。
     Logs {
-        #[arg(long, default_value_t = 30)]
-        limit: usize,
+        #[arg(long, allow_hyphen_values = true)]
+        pid: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        since_ms: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        until_ms: Option<String>,
+        #[arg(long, allow_hyphen_values = true)]
+        limit: Option<String>,
     },
     /// 一键构建 → 安装 → 启动 → 等首屏 → 聚合报错。
     Deploy {
@@ -151,8 +167,22 @@ enum FlowAction {
     },
     /// 查看 flow 元信息与步骤清单。
     Info { flow: String },
-    /// 从最近一次运行读取失败步骤、耗时和续跑状态。
-    Report { flow: String },
+    /// 从最近一次或指定的运行读取失败步骤、耗时、续跑状态及只读复测比对。
+    Report {
+        flow: String,
+        /// 指定运行编号（省略时取最近一次运行）。
+        #[arg(long)]
+        run: Option<String>,
+        /// 与指定基线运行编号做只读同条件比对。
+        #[arg(long)]
+        compare_to: Option<String>,
+        /// 返回带证据编号的精简诊断。
+        #[arg(long)]
+        brief: bool,
+        /// 补查已核实运行中的一条证据。
+        #[arg(long, requires = "run", conflicts_with_all = ["brief", "compare_to"])]
+        evidence_seq: Option<u64>,
+    },
     /// 快进已配置的 Git 仓库，普通本地目录重新索引。
     Update,
     /// 离线校验 flow 文件，打印步骤计划。
@@ -188,6 +218,12 @@ enum FlowAction {
         /// 把本次运行的步骤也录进该 owner 的草稿（默认不录）。
         #[arg(long)]
         record_trail: bool,
+        /// 独立诊断配置文件路径（JSON）。
+        #[arg(long)]
+        diagnose: Option<std::path::PathBuf>,
+        /// 只返回精简诊断，完整报告仍留在本地。
+        #[arg(long, requires = "diagnose", conflicts_with = "dry_run")]
+        brief: bool,
     },
     /// 草稿录制：--reset 开始/清空，之后该 owner 成功的 act/tap/text/key 都会被记录；--out 导出。
     Draft {
@@ -236,6 +272,16 @@ fn parse_kv(s: &str) -> Result<(String, String), String> {
 }
 
 #[derive(clap::Subcommand)]
+enum LinkAction {
+    /// 用 USB 绑定当前手机并开启无线调试，已有绑定时重新检测地址。
+    Enable,
+    /// 检查当前传输路径，必要时重连已配对的无线目标。
+    Status,
+    /// 关闭为这台手机开启的无线调试并清理绑定。
+    Disable,
+}
+
+#[derive(clap::Subcommand)]
 enum LeaseAction {
     Acquire {
         #[arg(long, default_value_t = 300_000)]
@@ -265,16 +311,82 @@ fn main() -> ExitCode {
 fn run(cli: &mut Cli) -> Result<String, HmError> {
     cli.target = cli.target.take().or_else(|| std::env::var("HMOS_TARGET").ok());
     let needs_target = match &cli.cmd {
-        Cmd::Doctor | Cmd::Capabilities | Cmd::Setup { .. } => false,
+        Cmd::Doctor | Cmd::Link { .. } | Cmd::Mirror { .. } | Cmd::Capabilities | Cmd::Setup { .. } => false,
         Cmd::ReadText { image, .. } => image.is_none(),
-        Cmd::Flow { action } => matches!(action, FlowAction::Run { dry_run: false, .. }),
+        Cmd::Flow { action } => {
+            if let FlowAction::Run {
+                flow,
+                inputs,
+                from,
+                to,
+                dry_run,
+                confirm,
+                timeout_scale,
+                no_preflight,
+                screenshot_each,
+                record_trail,
+                diagnose: Some(diag_path),
+                ..
+            } = action
+            {
+                let store = hm_core::flow::FlowStore::open()?;
+                let (_id, f) = store.load(flow)?;
+                let steps = hm_core::flow::validate(&f)?;
+                let opts = hm_core::flow::RunOptions {
+                    from: *from,
+                    to: *to,
+                    confirm: *confirm,
+                    timeout_scale: *timeout_scale,
+                    preflight: !no_preflight,
+                    screenshot_each: *screenshot_each,
+                    inputs: inputs.iter().cloned().collect(),
+                };
+                let case = hm_core::diagnose::DiagnoseCase::from_file(diag_path)?;
+                case.validate_for_flow(&f, &steps, &opts, *record_trail, &cli.owner)?;
+                let _ = dry_run;
+            }
+            matches!(action, FlowAction::Run { dry_run: false, .. })
+        }
         Cmd::Lease { .. } => cli.target.is_none(),
         _ => true,
     };
+    if let Cmd::Logs { pid, since_ms, until_ms, limit } = &cli.cmd {
+        hm_core::hilog::LogQuery::from_cli(
+            pid.as_deref(),
+            since_ms.as_deref(),
+            until_ms.as_deref(),
+            limit.as_deref(),
+        )?;
+    }
     if needs_target {
         cli.target = Some(Hdc::detect()?.select_target(cli.target.as_deref())?);
+    } else if matches!(cli.cmd, Cmd::Lease { .. }) {
+        cli.target = cli.target.as_deref().map(hm_core::transport::canonical_target).transpose()?;
     }
     match &cli.cmd {
+        Cmd::Mirror { op } => Ok(hm_core::mirror::control(op)?.to_string()),
+        Cmd::Link { action } => {
+            let hdc = Hdc::detect()?;
+            let target = cli.target.as_deref();
+            let report = match action {
+                LinkAction::Enable => hm_core::transport::enable(&hdc, target, &cli.owner)?,
+                LinkAction::Status => hm_core::transport::status(&hdc, target)?,
+                LinkAction::Disable => hm_core::transport::disable(&hdc, target, &cli.owner)?,
+            };
+            if cli.json {
+                serde_json::to_string_pretty(&report).map_err(HmError::from_json)
+            } else {
+                let route = match report.transport {
+                    Some(hm_core::hdc::Transport::Usb) => "USB",
+                    Some(hm_core::hdc::Transport::Tcp) => "TCP",
+                    Some(_) => "其他",
+                    None => "未检测",
+                };
+                Ok(format!("自动切换{}，当前路径 {route}{}",
+                    if report.enabled { "已启用" } else { "已关闭" },
+                    if report.wifi_verified { "，Wi-Fi 已核验" } else { "" }))
+            }
+        }
         Cmd::Setup { client, print, config } => setup::configure(*client, *print, config.as_deref()),
         Cmd::Doctor => {
             let report = hm_core::doctor::run(cli.target.as_deref());
@@ -420,13 +532,25 @@ fn run(cli: &mut Cli) -> Result<String, HmError> {
             };
             Ok(format!("截图已保存：{}", saved.display()))
         }
-        Cmd::Logs { limit } => {
+        Cmd::Logs { pid, since_ms, until_ms, limit } => {
+            let query = hm_core::hilog::LogQuery::from_cli(
+                pid.as_deref(),
+                since_ms.as_deref(),
+                until_ms.as_deref(),
+                limit.as_deref(),
+            )?;
             let hdc = Hdc::detect()?;
-            let report = hm_core::hilog::collect(&hdc, cli.target.as_deref(), *limit)?;
-            if report.is_clean() {
-                return Ok("日志干净：无错误级输出，无崩溃文件。".to_string());
+            let report = hm_core::hilog::collect_with_query(&hdc, cli.target.as_deref(), &query)?;
+            let out = if cli.json {
+                serde_json::to_string_pretty(&report).map_err(HmError::from_json)?
+            } else {
+                report.compact()
+            };
+            if report.all_unavailable() {
+                println!("{out}");
+                std::process::exit(2);
             }
-            Ok(report.compact())
+            Ok(out)
         }
         Cmd::Deploy { project, bundle, ability, timeout_ms, hap } => {
             let hdc = Hdc::detect()?;
@@ -502,8 +626,21 @@ fn run_flow_cmd(cli: &Cli, action: &FlowAction) -> Result<String, HmError> {
                 .collect::<Vec<_>>()
                 .join("\n"))
         }
-        FlowAction::Report { flow } => {
-            serde_json::to_string_pretty(&store.latest_report(flow)?).map_err(HmError::from_json)
+        FlowAction::Report {
+            flow,
+            run,
+            compare_to,
+            brief,
+            evidence_seq,
+        } => {
+            let report = store.report(flow, run.as_deref(), compare_to.as_deref())?;
+            if *brief {
+                Ok(hm_core::brief::report(&report).to_string())
+            } else if let Some(seq) = evidence_seq {
+                Ok(hm_core::brief::evidence(&report, *seq)?.to_string())
+            } else {
+                serde_json::to_string_pretty(&report).map_err(HmError::from_json)
+            }
         }
         FlowAction::Update => {
             serde_json::to_string_pretty(&store.update()?).map_err(HmError::from_json)
@@ -588,15 +725,11 @@ fn run_flow_cmd(cli: &Cli, action: &FlowAction) -> Result<String, HmError> {
             no_preflight,
             screenshot_each,
             record_trail,
+            diagnose,
+            brief,
         } => {
             let (id, f) = store.load(flow)?;
             let steps = validate(&f)?;
-            if *dry_run {
-                return Ok(format!(
-                    "dry-run {id}（不连接设备）\n{}",
-                    plan_text(&steps, *from, to.unwrap_or(steps.len()))
-                ));
-            }
             let opts = RunOptions {
                 from: *from,
                 to: *to,
@@ -606,23 +739,77 @@ fn run_flow_cmd(cli: &Cli, action: &FlowAction) -> Result<String, HmError> {
                 screenshot_each: *screenshot_each,
                 inputs: inputs.iter().cloned().collect(),
             };
-            let run_dir = FlowStore::new_run_dir(&id)?;
+            let diag_case = diagnose
+                .as_deref()
+                .map(hm_core::diagnose::DiagnoseCase::from_file)
+                .transpose()?;
+            if let Some(case) = &diag_case {
+                case.validate_for_flow(&f, &steps, &opts, *record_trail, &cli.owner)?;
+            }
+            if *dry_run {
+                return Ok(format!(
+                    "dry-run {id}（不连接设备）\n{}",
+                    plan_text(&steps, *from, to.unwrap_or(steps.len()))
+                ));
+            }
             let mut ok = true;
-            let text = with_session(cli, |sess, dev| {
-                let report =
-                    run_flow(&id, &f, &steps, &opts, sess, dev, &sleep_ms, &run_dir, &mut |ev| {
-                        eprintln!("{ev}");
-                    })?;
+            let text = if let Some(case) = &diag_case {
+                let hdc = Hdc::detect()?;
+                let serial = hm_core::diagnose::preflight_lease_and_target(
+                    &hdc,
+                    cli.target.as_deref(),
+                    &cli.owner,
+                )?;
+                let dev = UiDriver::new(&hdc, Some(&serial));
+                let mut sess = Session::new(&cli.owner, Some(&serial));
+                let run_dir = FlowStore::new_run_dir(&id)?;
+                let ctx = hm_core::flow::DiagnoseRunCtx {
+                    case,
+                    hdc: Some(&hdc),
+                    target: Some(&serial),
+                };
+                let report = hm_core::flow::run_flow_diagnosed(
+                    &id,
+                    &f,
+                    &steps,
+                    &opts,
+                    Some(ctx),
+                    None,
+                    None,
+                    &mut sess,
+                    &dev,
+                    &sleep_ms,
+                    &run_dir,
+                    &mut |ev| {
+                        if !brief { eprintln!("{ev}"); }
+                    },
+                )?;
                 ok = report.ok;
-                if *record_trail {
-                    DraftLog::record_if_active(&cli.owner, &report.replays);
-                }
-                if cli.json {
-                    serde_json::to_string_pretty(&report).map_err(HmError::from_json)
+                if *brief {
+                    hm_core::brief::report(&serde_json::json!(report)).to_string()
+                } else if cli.json {
+                    serde_json::to_string_pretty(&report).map_err(HmError::from_json)?
                 } else {
-                    Ok(report.compact())
+                    report.compact()
                 }
-            })?;
+            } else {
+                let run_dir = FlowStore::new_run_dir(&id)?;
+                with_session(cli, |sess, dev| {
+                    let report =
+                        run_flow(&id, &f, &steps, &opts, sess, dev, &sleep_ms, &run_dir, &mut |ev| {
+                            eprintln!("{ev}");
+                        })?;
+                    ok = report.ok;
+                    if *record_trail {
+                        DraftLog::record_if_active(&cli.owner, &report.replays);
+                    }
+                    if cli.json {
+                        serde_json::to_string_pretty(&report).map_err(HmError::from_json)
+                    } else {
+                        Ok(report.compact())
+                    }
+                })?
+            };
             if !ok {
                 println!("{text}");
                 std::process::exit(2);
@@ -667,6 +854,7 @@ fn run_steps_configured(
     options: BatchOptions,
 ) -> Result<String, HmError> {
     let mut failed = false;
+    let brief = options.brief;
     let text = with_session(cli, |sess, dev| {
         let report = run_configured(sess, dev, steps, &sleep_ms, options);
         hm_core::draft::DraftLog::record_if_active(
@@ -674,7 +862,7 @@ fn run_steps_configured(
             report.steps.iter().filter_map(|s| s.replay.as_ref()),
         );
         failed = !report.ok;
-        if options.brief {
+        if brief {
             Ok(if cli.json {
                 report.brief(sess).to_string()
             } else {

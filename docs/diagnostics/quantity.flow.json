@@ -1,0 +1,19 @@
+{
+  "version": 1,
+  "name": "数量从 9 加到 10，操作仅一次",
+  "app": "com.example.devlogquantity",
+  "risk": "navigation",
+  "steps": [
+    {
+      "kind": "wait_for",
+      "expect": { "app": "com.example.devlogquantity", "label": "数量 9", "exact": true },
+      "timeout_ms": 2000
+    },
+    { "kind": "tap", "label": "加一", "element_kind": "Button" },
+    {
+      "kind": "wait_for",
+      "expect": { "app": "com.example.devlogquantity", "label": "数量 10", "exact": true },
+      "timeout_ms": 1200
+    }
+  ]
+}

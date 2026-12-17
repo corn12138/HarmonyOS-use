@@ -6,7 +6,7 @@
 //! - 只要有变更已生效或结果未知，整批 retry_safe=false，给出从第几步续跑的提示；
 //! - 结束时只读一次屏做增量观测，而不是每步都读。
 
-use crate::action::{resolve_label, visible_labels, Action, Direction, Expect, Target};
+use crate::action::{is_editable_class, resolve_label, visible_labels, Action, Direction, Expect, Target};
 use crate::device::{Device, Key};
 use crate::error::{FailureKind, HmError};
 use crate::outcome::{ActionResult, Observation, Outcome};
@@ -18,11 +18,13 @@ use std::time::Instant;
 
 pub const MAX_SETTLE_MS: u64 = 10_000;
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub struct BatchOptions {
     pub observe: bool,
     pub settle_ms: u64,
     pub brief: bool,
+    pub safe_diagnostics: bool,
+    pub diagnose_bundle: Option<String>,
 }
 
 impl Default for BatchOptions {
@@ -31,6 +33,8 @@ impl Default for BatchOptions {
             observe: true,
             settle_ms: 0,
             brief: false,
+            safe_diagnostics: false,
+            diagnose_bundle: None,
         }
     }
 }
@@ -96,6 +100,12 @@ pub struct StepReport {
     pub error: Option<serde_json::Value>,
     #[serde(skip)]
     pub replay: Option<Replay>,
+    #[serde(skip)]
+    pub last_layout: Option<Layout>,
+    #[serde(skip)]
+    pub observed_bundle: Option<String>,
+    #[serde(skip)]
+    pub attempted_mutation: bool,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -105,6 +115,8 @@ pub struct BatchReport {
     pub ok: bool,
     pub total: usize,
     pub completed: usize,
+    #[serde(default, skip_serializing_if = "is_zero_usize")]
+    pub attempted_actions: usize,
     pub applied_actions: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub stopped_at: Option<usize>,
@@ -158,6 +170,25 @@ pub fn run_configured(
     sleep: &dyn Fn(u64),
     options: BatchOptions,
 ) -> BatchReport {
+    run_traced(sess, dev, steps, sleep, options, None)
+}
+
+pub struct StepWindows<'a> {
+    pub index: usize,
+    pub action: &'a Action,
+    pub outcome: Outcome,
+    pub before: Option<&'a str>,
+    pub after: Option<&'a str>,
+}
+
+pub fn run_traced(
+    sess: &mut Session,
+    dev: &dyn Device,
+    steps: &[Action],
+    sleep: &dyn Fn(u64),
+    options: BatchOptions,
+    trace: Option<&dyn Fn(StepWindows<'_>)>,
+) -> BatchReport {
     let started = Instant::now();
     let baseline_id = sess.latest().map(|s| s.id.clone());
     let baseline: Vec<Element> = sess
@@ -166,6 +197,7 @@ pub fn run_configured(
         .map(|s| s.elements.clone())
         .unwrap_or_default();
     let mut reports = Vec::with_capacity(steps.len());
+    let mut attempted_actions = 0usize;
     let mut applied_actions = 0usize;
     let mut stopped_at = None;
     let mut wait_frame = None;
@@ -173,21 +205,78 @@ pub fn run_configured(
     for (i, action) in steps.iter().enumerate() {
         // 仅批末成功等待的帧能作为动作后的观测；任何下一步都需要重新确认现场。
         wait_frame = None;
+        let mut step_last_layout = None;
+        let mut before = None;
         let t0 = Instant::now();
-        let (res, replay) = if action.mutates() {
+        let (res, replay, attempted_mutation) = if action.mutates() {
             match sess.guard_lease() {
-                Ok(()) => exec(sess, dev, action, sleep, &mut wait_frame),
-                Err(e) => {
-                    (ActionResult::rejected(action.name(), e.headline.clone(), e.to_json()), None)
+                Ok(()) => {
+                    // 定位型操作已在执行前读屏。按键等操作需要另取前台，不能借用上一帧。
+                    let needs_before = match action {
+                        Action::Back | Action::Enter | Action::Home | Action::Recents
+                        | Action::LaunchApp { .. } | Action::StopApp { .. }
+                        | Action::Type { target: None, .. } | Action::Swipe { .. } => true,
+                        Action::Tap(Target::Point { x, y })
+                        | Action::LongPress(Target::Point { x, y })
+                        | Action::Type { target: Some(Target::Point { x, y }), .. } => *x > 1.0 || *y > 1.0,
+                        _ => false,
+                    };
+                    if trace.is_some() && needs_before {
+                        before = dev.layout().ok().and_then(|l| l.bundle);
+                    }
+                    exec(
+                        sess,
+                        dev,
+                        action,
+                        sleep,
+                        options.safe_diagnostics,
+                        options.diagnose_bundle.as_deref(),
+                        &mut wait_frame,
+                        &mut step_last_layout,
+                    )
                 }
+                Err(e) => (
+                    ActionResult::rejected(action.name(), e.headline.clone(), e.to_json()),
+                    None,
+                    false,
+                ),
             }
         } else {
-            exec(sess, dev, action, sleep, &mut wait_frame)
+            exec(
+                sess,
+                dev,
+                action,
+                sleep,
+                options.safe_diagnostics,
+                options.diagnose_bundle.as_deref(),
+                &mut wait_frame,
+                &mut step_last_layout,
+            )
         };
+        if attempted_mutation {
+            attempted_actions += 1;
+        }
         if res.outcome == Outcome::Applied && action.mutates() {
             applied_actions += 1;
         }
         let failed = res.outcome != Outcome::Applied;
+        let observed_bundle = step_last_layout.as_ref().and_then(|l| l.bundle.clone());
+        if let Some(observe_step) = trace {
+            let after = if attempted_mutation {
+                dev.layout().ok().and_then(|l| l.bundle)
+            } else if !action.mutates() {
+                observed_bundle.clone()
+            } else {
+                None
+            };
+            observe_step(StepWindows {
+                index: i + 1,
+                action,
+                outcome: res.outcome,
+                before: if action.mutates() { observed_bundle.as_deref().or(before.as_deref()) } else { None },
+                after: after.as_deref(),
+            });
+        }
         reports.push(StepReport {
             index: i + 1,
             action: action.describe(),
@@ -196,6 +285,9 @@ pub fn run_configured(
             elapsed_ms: t0.elapsed().as_millis() as u64,
             error: res.error,
             replay: if failed { None } else { replay },
+            last_layout: step_last_layout,
+            observed_bundle,
+            attempted_mutation,
         });
         if failed {
             stopped_at = Some(i + 1);
@@ -276,6 +368,7 @@ pub fn run_configured(
         ok: stopped_at.is_none(),
         total: steps.len(),
         completed: reports.iter().filter(|r| r.outcome == Outcome::Applied).count(),
+        attempted_actions,
         applied_actions,
         stopped_at,
         retry_safe,
@@ -288,15 +381,42 @@ pub fn run_configured(
     }
 }
 
+fn is_zero_usize(n: &usize) -> bool {
+    *n == 0
+}
+
+fn verify_diagnose_window(layout: &Layout, target_bundle: &str) -> Result<(), HmError> {
+    match layout.bundle.as_deref() {
+        None => Err(HmError::new(
+            FailureKind::InvalidAction,
+            "当前前台窗口未知，已阻止操作。",
+            "先确认目标应用处于前台。",
+            "window_bundle_unverified",
+        )),
+        Some(fg) if fg != target_bundle => Err(HmError::new(
+            FailureKind::InvalidAction,
+            format!("当前前台窗口为 {fg}，非诊断目标 {target_bundle}，已阻止操作。"),
+            "切回目标应用后重试。",
+            "target_window_mismatch",
+        )),
+        Some(_) => Ok(()),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
 fn exec(
     sess: &Session,
     dev: &dyn Device,
     action: &Action,
     sleep: &dyn Fn(u64),
+    safe_diagnostics: bool,
+    diagnose_bundle: Option<&str>,
     wait_frame: &mut Option<Layout>,
-) -> (ActionResult, Option<Replay>) {
+    step_last_layout: &mut Option<Layout>,
+) -> (ActionResult, Option<Replay>, bool) {
     let name = action.name();
-    let reject = |e: HmError| (ActionResult::rejected(name, e.headline.clone(), e.to_json()), None);
+    let reject =
+        |e: HmError| (ActionResult::rejected(name, e.headline.clone(), e.to_json()), None, false);
     let mut step = Map::new();
     step.insert("kind".into(), name.into());
     let mut fragile = None;
@@ -306,10 +426,13 @@ fn exec(
     // 先把定位全部解析成坐标：这一段失败时设备上什么都没发生。
     let sent: Result<String, HmError> = match action {
         Action::Tap(t) | Action::LongPress(t) => {
-            let r = match resolve(sess, dev, t) {
+            let r = match resolve(sess, dev, t, safe_diagnostics, diagnose_bundle, step_last_layout) {
                 Ok(v) => v,
                 Err(e) => return reject(e),
             };
+            if let Some(f) = r.fresh.as_ref() {
+                *step_last_layout = Some(f.clone());
+            }
             fragile = replay_target(t, &r, &mut step, true);
             app = r.app();
             let p = r.point;
@@ -322,7 +445,7 @@ fn exec(
                 format!(
                     "已{} {} @({},{})",
                     if name == "tap" { "点击" } else { "长按" },
-                    label_of(r.el.as_ref()),
+                    label_of(r.el.as_ref(), safe_diagnostics),
                     p.0,
                     p.1
                 )
@@ -330,24 +453,54 @@ fn exec(
         }
         Action::Type { text, target } => {
             let at = match target {
-                Some(t) => match resolve(sess, dev, t) {
+                Some(t) => match resolve(sess, dev, t, safe_diagnostics, diagnose_bundle, step_last_layout) {
                     Ok(r) => {
+                        if let Some(f) = r.fresh.as_ref() {
+                            *step_last_layout = Some(f.clone());
+                        }
                         fragile = replay_target(t, &r, &mut step, true);
                         app = r.app();
                         Some(r.point)
                     }
                     Err(e) => return reject(e),
                 },
-                None => None,
+                None => {
+                    if let Some(tb) = diagnose_bundle {
+                        let fresh = match dev.layout() {
+                            Ok(l) => l,
+                            Err(e) => return reject(e),
+                        };
+                        *step_last_layout = Some(fresh.clone());
+                        if let Err(e) = verify_diagnose_window(&fresh, tb) {
+                            return reject(e);
+                        }
+                    }
+                    None
+                }
             };
             typed = Some(text.clone());
             dev.input_text(at, text).map(|_| format!("已输入 {} 个字符。", text.chars().count()))
         }
         Action::Swipe { from, to, speed } => {
-            let screen = if [from.0, from.1, to.0, to.1].iter().all(|v| *v <= 1.0) {
-                match dev.layout().and_then(screen_of) {
-                    Ok(s) => Some(s),
+            let need_ratio = [from.0, from.1, to.0, to.1].iter().all(|v| *v <= 1.0);
+            let screen = if need_ratio || diagnose_bundle.is_some() {
+                let fresh = match dev.layout() {
+                    Ok(l) => l,
                     Err(e) => return reject(e),
+                };
+                *step_last_layout = Some(fresh.clone());
+                if let Some(tb) = diagnose_bundle {
+                    if let Err(e) = verify_diagnose_window(&fresh, tb) {
+                        return reject(e);
+                    }
+                }
+                if need_ratio {
+                    match screen_of(fresh) {
+                        Ok(s) => Some(s),
+                        Err(e) => return reject(e),
+                    }
+                } else {
+                    None
                 }
             } else {
                 None
@@ -370,8 +523,11 @@ fn exec(
                         "",
                     ))
                 }
-                Some(t) => match resolve(sess, dev, t) {
+                Some(t) => match resolve(sess, dev, t, safe_diagnostics, diagnose_bundle, step_last_layout) {
                     Ok(r) => {
+                        if let Some(f) = r.fresh.as_ref() {
+                            *step_last_layout = Some(f.clone());
+                        }
                         fragile = replay_target(t, &r, &mut step, false);
                         app = r.app();
                         match r.el {
@@ -381,21 +537,57 @@ fn exec(
                     }
                     Err(e) => return reject(e),
                 },
-                None => match dev.layout().and_then(screen_of) {
-                    Ok((w, h)) => (0, 0, w, h),
-                    Err(e) => return reject(e),
-                },
+                None => {
+                    let fresh = match dev.layout() {
+                        Ok(l) => l,
+                        Err(e) => return reject(e),
+                    };
+                    *step_last_layout = Some(fresh.clone());
+                    if let Some(tb) = diagnose_bundle {
+                        if let Err(e) = verify_diagnose_window(&fresh, tb) {
+                            return reject(e);
+                        }
+                    }
+                    match screen_of(fresh) {
+                        Ok((w, h)) => (0, 0, w, h),
+                        Err(e) => return reject(e),
+                    }
+                }
             };
             let (a, b) = scroll_gesture(region, *direction);
             dev.swipe(a, b, 2000).map(|_| format!("已滚动 {direction:?}").to_lowercase())
         }
-        Action::Back => dev.key(Key::Back).map(|_| "已按返回键。".into()),
+        Action::Back => {
+            if let Some(tb) = diagnose_bundle {
+                let fresh = match dev.layout() {
+                    Ok(l) => l,
+                    Err(e) => return reject(e),
+                };
+                *step_last_layout = Some(fresh.clone());
+                if let Err(e) = verify_diagnose_window(&fresh, tb) {
+                    return reject(e);
+                }
+            }
+            dev.key(Key::Back).map(|_| "已按返回键。".into())
+        }
         Action::Recents => dev.key(Key::Recents).map(|_| "已发送最近任务按键。".into()),
         Action::StopApp { app: bundle } => {
             step.insert("app".into(), bundle.clone().into());
             dev.stop(bundle).map(|_| format!("已停止 {bundle}。"))
         }
-        Action::Enter => dev.key(Key::Enter).map(|_| "已发送回车键。".into()),
+        Action::Enter => {
+            if let Some(tb) = diagnose_bundle {
+                let fresh = match dev.layout() {
+                    Ok(l) => l,
+                    Err(e) => return reject(e),
+                };
+                *step_last_layout = Some(fresh.clone());
+                if let Err(e) = verify_diagnose_window(&fresh, tb) {
+                    return reject(e);
+                }
+            }
+            dev.key(Key::Enter).map(|_| "已发送回车键。".into())
+        }
         Action::Home => dev.key(Key::Home).map(|_| "已回到桌面。".into()),
         Action::LaunchApp { app: bundle, ability } => {
             step.insert("app".into(), bundle.clone().into());
@@ -413,7 +605,23 @@ fn exec(
             dev.launch(bundle, &resolved).map(|_| format!("已启动 {bundle}/{resolved}。"))
         }
         Action::WaitFor { expect, timeout_ms, poll_ms } => {
-            let res = wait_for(dev, expect, *timeout_ms, *poll_ms, sleep, wait_frame);
+            // 诊断模式下未显式填写 expect.app 时，默认绑定到诊断目标包，避免把其他应用的标题当成通过证据。
+            let mut effective = expect.clone();
+            if effective.app.is_none() {
+                if let Some(tb) = diagnose_bundle {
+                    effective.app = Some(tb.to_string());
+                }
+            }
+            let res = wait_for(
+                dev,
+                &effective,
+                *timeout_ms,
+                *poll_ms,
+                sleep,
+                safe_diagnostics,
+                wait_frame,
+                step_last_layout,
+            );
             let mut e = Map::new();
             if let Some(a) = &expect.app {
                 e.insert("app".into(), a.clone().into());
@@ -436,7 +644,7 @@ fn exec(
             step.insert("expect".into(), Value::Object(e));
             step.insert("timeout_ms".into(), json!(timeout_ms));
             let replay = Replay { step, typed: None, fragile: None, app: expect.app.clone() };
-            return (res, Some(replay));
+            return (res, Some(replay), false);
         }
     };
 
@@ -444,6 +652,7 @@ fn exec(
         Ok(headline) => (
             ActionResult::applied(name, headline, None),
             Some(Replay { step, typed, fragile, app }),
+            action.mutates(),
         ),
         // 命令已发出但报告失败：能确定没生效的（如 aa start 明确报错）算拒绝，其余一律未知。
         Err(e) if matches!(e.kind, FailureKind::StartFailed | FailureKind::StopFailed) => reject(e),
@@ -453,6 +662,7 @@ fn exec(
                 &HmError::outcome_unknown(format!("{}：{}", e.headline, e.detail)),
             ),
             None,
+            action.mutates(),
         ),
     }
 }
@@ -531,7 +741,14 @@ fn replay_target(
 }
 
 /// 解析定位，返回点击坐标、目标元素与当时的界面。
-fn resolve(sess: &Session, dev: &dyn Device, t: &Target) -> Result<Resolved, HmError> {
+fn resolve(
+    sess: &Session,
+    dev: &dyn Device,
+    t: &Target,
+    safe_diagnostics: bool,
+    diagnose_bundle: Option<&str>,
+    step_last_layout: &mut Option<Layout>,
+) -> Result<Resolved, HmError> {
     match t {
         Target::Ref { snapshot, element } => {
             let snap = sess.get(snapshot).ok_or_else(|| HmError::snapshot_unknown(snapshot))?;
@@ -539,6 +756,10 @@ fn resolve(sess: &Session, dev: &dyn Device, t: &Target) -> Result<Resolved, HmE
                 HmError::element_missing(format!("快照 {snapshot} 中没有 {element}"))
             })?;
             let fresh = dev.layout()?;
+            *step_last_layout = Some(fresh.clone());
+            if let Some(tb) = diagnose_bundle {
+                verify_diagnose_window(&fresh, tb)?;
+            }
             if snap.bundle != fresh.bundle {
                 return Err(HmError::ui_drifted("前台应用已切换"));
             }
@@ -549,17 +770,29 @@ fn resolve(sess: &Session, dev: &dyn Device, t: &Target) -> Result<Resolved, HmE
                 find_anchor(&snap.elements, el).and_then(|_| find_anchor(&fresh.elements, el))
             }
             .ok_or_else(|| {
-                HmError::ui_drifted(format!(
-                    "{element}@{snapshot} [{}] \"{}\" 已不在当前界面",
-                    el.class, el.text
-                ))
+                if safe_diagnostics || is_editable_class(&el.class) {
+                    HmError::ui_drifted(format!("{element}@{snapshot} [{}] 已不在当前界面", el.class))
+                } else {
+                    HmError::ui_drifted(format!(
+                        "{element}@{snapshot} [{}] \"{}\" 已不在当前界面",
+                        el.class,
+                        crate::redact::redact_text(&el.text, &[])
+                    ))
+                }
             })?
             .clone();
             Ok(Resolved { point: anchor.center(), el: Some(anchor), fresh: Some(fresh) })
         }
         Target::Kind(kind) => {
             let fresh = dev.layout()?;
-            let mut candidates = fresh.elements.iter().filter(|e| e.class == *kind);
+            *step_last_layout = Some(fresh.clone());
+            if let Some(tb) = diagnose_bundle {
+                verify_diagnose_window(&fresh, tb)?;
+            }
+            let mut candidates = fresh
+                .elements
+                .iter()
+                .filter(|e| e.class == *kind && (diagnose_bundle.is_none() || e.window_bundle.is_none()));
             let first = candidates
                 .next()
                 .ok_or_else(|| HmError::element_missing(format!("当前界面没有 {kind} 控件")))?;
@@ -572,28 +805,63 @@ fn resolve(sess: &Session, dev: &dyn Device, t: &Target) -> Result<Resolved, HmE
         }
         Target::Label { label, kind } => {
             let fresh = dev.layout()?;
-            match resolve_label(&fresh.elements, label, kind.as_deref()) {
+            *step_last_layout = Some(fresh.clone());
+            if let Some(tb) = diagnose_bundle {
+                verify_diagnose_window(&fresh, tb)?;
+            }
+            let filtered: Vec<Element> = if diagnose_bundle.is_some() {
+                fresh
+                    .elements
+                    .iter()
+                    .filter(|e| e.window_bundle.is_none())
+                    .cloned()
+                    .collect()
+            } else {
+                Vec::new()
+            };
+            let pool: &[Element] = if diagnose_bundle.is_some() {
+                &filtered
+            } else {
+                &fresh.elements
+            };
+            match resolve_label(pool, label, kind.as_deref()) {
                 Ok(el) => {
                     let el = el.clone();
                     Ok(Resolved { point: el.center(), el: Some(el), fresh: Some(fresh) })
                 }
                 Err(mut e) => {
                     if e.kind == FailureKind::ElementMissing {
-                        e.detail = format!(
-                            "{}；当前可见：{}",
-                            e.detail,
-                            visible_labels(&fresh.elements, 15)
-                        );
+                        if safe_diagnostics {
+                            e.detail = format!(
+                                "{}；当前可见控件 {} 个",
+                                e.detail,
+                                fresh.elements.len()
+                            );
+                        } else {
+                            e.detail = format!(
+                                "{}；当前可见：{}",
+                                e.detail,
+                                visible_labels(&fresh.elements, 15)
+                            );
+                        }
                     }
                     Err(e)
                 }
             }
         }
         Target::Point { x, y } => {
-            if *x <= 1.0 && *y <= 1.0 {
+            if (*x <= 1.0 && *y <= 1.0) || diagnose_bundle.is_some() {
                 let fresh = dev.layout()?;
-                let screen = screen_of(fresh.clone())?;
-                Ok(Resolved { point: to_px((*x, *y), Some(screen)), el: None, fresh: Some(fresh) })
+                *step_last_layout = Some(fresh.clone());
+                if let Some(tb) = diagnose_bundle {
+                    verify_diagnose_window(&fresh, tb)?;
+                }
+                let screen = if *x <= 1.0 && *y <= 1.0 {
+                    Some(screen_of(fresh.clone())?)
+                } else {
+                    None
+                };
+                Ok(Resolved { point: to_px((*x, *y), screen), el: None, fresh: Some(fresh) })
             } else {
                 Ok(Resolved { point: to_px((*x, *y), None), el: None, fresh: None })
             }
@@ -601,13 +869,16 @@ fn resolve(sess: &Session, dev: &dyn Device, t: &Target) -> Result<Resolved, HmE
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 fn wait_for(
     dev: &dyn Device,
     expect: &Expect,
     timeout_ms: u64,
     poll_ms: u64,
     sleep: &dyn Fn(u64),
+    safe_diagnostics: bool,
     wait_frame: &mut Option<Layout>,
+    step_last_layout: &mut Option<Layout>,
 ) -> ActionResult {
     let start = Instant::now();
     // 次数上限保证注入空 sleep 的单测也会结束。
@@ -616,6 +887,7 @@ fn wait_for(
     for attempt in 0..max_attempts {
         if let Ok(l) = dev.layout() {
             if satisfied(&l, expect) {
+                *step_last_layout = Some(l.clone());
                 *wait_frame = Some(l);
                 return ActionResult::applied(
                     "wait_for",
@@ -631,6 +903,11 @@ fn wait_for(
         sleep(poll_ms.min(timeout_ms.saturating_sub(start.elapsed().as_millis() as u64)));
     }
     let detail = match &last {
+        Some(l) if safe_diagnostics => format!(
+            "当前 app={}，可见控件 {} 个",
+            l.bundle.as_deref().unwrap_or("?"),
+            l.elements.len()
+        ),
         Some(l) => format!(
             "当前 app={}；可见：{}",
             l.bundle.as_deref().unwrap_or("?"),
@@ -638,6 +915,7 @@ fn wait_for(
         ),
         None => "超时期间一次也没读到屏幕".into(),
     };
+    *step_last_layout = last;
     let e = HmError::wait_timeout(detail);
     ActionResult::rejected("wait_for", e.headline.clone(), e.to_json())
 }
@@ -711,9 +989,12 @@ fn scroll_gesture(b: (i32, i32, i32, i32), d: Direction) -> ((i32, i32), (i32, i
     }
 }
 
-fn label_of(el: Option<&Element>) -> String {
+fn label_of(el: Option<&Element>, safe_diagnostics: bool) -> String {
     match el {
-        Some(e) if !e.label().is_empty() => format!("[{}] \"{}\"", e.class, e.label()),
+        Some(e) if safe_diagnostics || is_editable_class(&e.class) => format!("[{}]", e.class),
+        Some(e) if !e.label().is_empty() => {
+            format!("[{}] \"{}\"", e.class, crate::redact::redact_text(e.label(), &[]))
+        }
         Some(e) => format!("[{}]", e.class),
         None => "坐标".into(),
     }

@@ -32,7 +32,11 @@ def check(binaries, work):
                            capture_output=True,encoding="utf-8",timeout=8,check=True)
         hello, tools, caps = [json.loads(row)["result"] for row in p.stdout.splitlines()]
         assert "tools" in hello["capabilities"] and not caps.get("isError",False)
-        assert {"hm_elements","hm_debug_logs","hm_dev_deploy"} <= {t["name"] for t in tools["tools"]}
+        schemas = {tool["name"]: tool["inputSchema"] for tool in tools["tools"]}
+        assert {"hm_elements", "hm_debug_logs", "hm_dev_deploy", "hm_diagnose", "hm_mirror"} <= schemas.keys()
+        assert schemas["hm_diagnose"]["properties"]["manual_stop"]["type"] == "boolean"
+        assert set(schemas["hm_mirror"]["properties"]["op"]["enum"]) == {"status", "reset-stats", "stop"}
+        assert "brief" in schemas["hm_flow_report"]["properties"]
 
     codex = work / "codex/config.toml"
     codex.parent.mkdir()

@@ -86,6 +86,14 @@ impl LeaseManager {
         self.read_checked(target).ok().flatten()
     }
 
+    pub fn check_free_or_owned(&self, target: &str, owner: &str) -> Result<(), HmError> {
+        let _lock = self.lock()?;
+        if target != "default" {
+            self.check_owner("default", owner)?;
+        }
+        self.check_owner(target, owner).map(|_| ())
+    }
+
     fn check_owner(&self, target: &str, owner: &str) -> Result<Option<Lease>, HmError> {
         let active = self.read_checked(target)?.filter(|lease| !lease.expired());
         if let Some(other) = active.as_ref().filter(|lease| lease.owner != owner) {

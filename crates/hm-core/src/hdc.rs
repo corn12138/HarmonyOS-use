@@ -11,6 +11,15 @@ use std::time::{Duration, Instant};
 pub struct TargetInfo {
     pub serial: String,
     pub state: TargetState,
+    pub transport: Transport,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
+#[serde(rename_all = "snake_case")]
+pub enum Transport {
+    Usb,
+    Tcp,
+    Other,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Serialize)]
@@ -64,8 +73,21 @@ impl Hdc {
 
     /// 执行 hdc 子命令，返回合并后的 stdout+stderr（hdc 部分输出走 stderr）。
     pub fn run(&self, args: &[&str]) -> Result<String, HmError> {
+        if let ["-t", target, ..] = args {
+            if let Some(pair) = crate::transport::Pair::for_target(Some(target))? {
+                return pair.execute(self, args);
+            }
+        }
+        self.direct(args)
+    }
+
+    pub(crate) fn direct(&self, args: &[&str]) -> Result<String, HmError> {
         let subcommand = if args.first() == Some(&"-t") { args.get(2) } else { args.first() };
-        let seconds = if matches!(subcommand, Some(&"file") | Some(&"install")) { 90 } else { 15 };
+        let seconds = match subcommand {
+            Some(&"file") | Some(&"install") => 90,
+            Some(&"tconn") => 4,
+            _ => 15,
+        };
         let out = bounded_output(Command::new(&self.path).args(args), Duration::from_secs(seconds))
             .map_err(|e| {
                 if e.kind() == io::ErrorKind::TimedOut {
@@ -96,7 +118,7 @@ impl Hdc {
                 if sensitive {
                     "输入命令的结果未确认。".into()
                 } else {
-                    failure.chars().take(500).collect::<String>()
+                    crate::redact::redact_text(&failure.chars().take(500).collect::<String>(), &[])
                 },
             ));
         }
@@ -143,7 +165,16 @@ impl Hdc {
     }
 
     pub fn select_target(&self, serial: Option<&str>) -> Result<String, HmError> {
-        select_target(&self.list_targets()?, serial)
+        Ok(self.select_route(serial, &self.list_targets()?)?.0)
+    }
+
+    pub(crate) fn select_route(&self, serial: Option<&str>, targets: &[TargetInfo]) -> Result<(String, Transport), HmError> {
+        if let Some(pair) = crate::transport::Pair::for_target(serial)? {
+            return Ok((pair.usb.clone(), pair.route(self, targets)?));
+        }
+        let id = select_target(targets, serial)?;
+        let route = targets.iter().find(|t| t.serial == id).map_or(Transport::Other, |t| t.transport);
+        Ok((id, route))
     }
 
     pub fn require_device(&self) -> Result<String, HmError> {
@@ -181,7 +212,12 @@ fn parse_targets(raw: &str) -> Result<Vec<TargetInfo>, HmError> {
         } else {
             continue;
         };
-        targets.push(TargetInfo { serial: fields[0].into(), state });
+        let transport = match fields.get(1).map(|s| s.to_ascii_lowercase()).as_deref() {
+            Some("usb") => Transport::Usb,
+            Some("tcp") => Transport::Tcp,
+            _ => Transport::Other,
+        };
+        targets.push(TargetInfo { serial: fields[0].into(), state, transport });
     }
     Ok(targets)
 }

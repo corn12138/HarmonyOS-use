@@ -11,19 +11,19 @@ CLI 与 MCP 共用 Rust 控制内核，通过鸿蒙的 `hdc`、`bm`、`aa` 和 `
 macOS 和 Linux 可以一条命令安装预编译版本并注册 Codex。其他客户端可将末尾参数换成 `claude-code`、`claude-desktop`、`deepseek-harness` 或 `antigravity`。
 
 ~~~sh
-curl -fsSL https://raw.githubusercontent.com/corn12138/HarmonyOS-use/v0.2.0-preview.3/install.sh | sh -s -- --client codex
+curl -fsSL https://raw.githubusercontent.com/corn12138/HarmonyOS-use/v0.2.0-preview.4/install.sh | sh -s -- --client codex
 ~~~
 
 Windows x64 使用 PowerShell。
 
 ~~~powershell
-& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/corn12138/HarmonyOS-use/v0.2.0-preview.3/install.ps1'))) -Client codex
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/corn12138/HarmonyOS-use/v0.2.0-preview.4/install.ps1'))) -Client codex
 ~~~
 
 已安装 Rust 1.89 或更高版本的开发者，也可以从 Git 标签安装相同版本的 CLI 和 MCP。
 
 ```bash
-cargo install --locked --git https://github.com/corn12138/HarmonyOS-use --tag v0.2.0-preview.3 hm-cli hm-mcp
+cargo install --locked --git https://github.com/corn12138/HarmonyOS-use --tag v0.2.0-preview.4 hm-cli hm-mcp
 hmos --version
 hmos setup codex
 ```
@@ -84,6 +84,41 @@ cargo build --release --workspace --locked
 
 从源码构建需要 Rust 1.89 或更高。macOS 上支持独立安装在 `~/Library/Huawei/command-line-tools` 的工具链。也可用 `HM_HDC_PATH` 指定 hdc。多台设备在线时用 `--target <序列号>` 或 `HMOS_TARGET` 选定目标。
 
+### USB 优先与 Wi-Fi 接续
+
+首次使用时，将电脑和鸿蒙手机接入同一可信 Wi-Fi，用 USB 接好手机并确认调试授权。每个状态目录可绑定一台手机。MCP 客户端请使用同一版本的 `hm-mcp`。
+
+```bash
+hmos link enable
+hmos link status --json
+hmos doctor
+```
+
+多台鸿蒙手机同时连线时，首次绑定用 `hmos --target <USB序列号> link enable`。绑定成功后，普通调用省略目标即可。已启动的旧版 MCP 服务需重新加载一次。之后插拔数据线可继续用同一个 MCP 会话。
+
+- 每次访问设备时优先选择已绑定手机的 USB。没有该 USB 时，验证主机 Wi-Fi 网卡到手机的私网子网、手机无线地址和配对标记，只连接绑定的地址。不会扫描局域网，也不会自动选择另一台手机。
+- `hm_status` 和 `hmos doctor --json` 的 `transport` 为 `usb` 或 `tcp`，设备身份保持不变。`link status` 的 `wifi_verified` 表示本次是否已核验无线通道，使用 USB 时会跳过无线检查。
+- 切换期间允许短暂等待并重新建立连接。点击、输入、安装等操作若丢失回执，不会自动重发，应先核对手机实际状态。检测发生在命令执行时，空闲时没有常驻轮询。
+- 同网判断依据为 Wi-Fi 接口和直连私网子网，不核对热点名称。手机 IP 变更、手机重启后无线调试失效或配对标记丢失时，接回 USB 再运行 `hmos link enable`。网络隔离、路由或设备身份无法核实时会停止无线访问。
+
+启用会在手机上开启 [HDC 网络调试](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/hdc/)，切换调试模式可能短暂断开已有连接。启用期间请使用可信网络并保护本地 `~/.hmos-use/auto-link.json`。不再使用时，保持手机可连接并执行 `hmos link disable` 关闭调试端口和移除绑定。若关闭未确认，接回 USB 后重试。
+
+### 在 Mac 连续看画面，让 AI 按需读证据
+
+[Mirror Lab](examples/mirror/README.md) 提供鸿蒙调试应用源码和本地播放器。用自己的调试签名安装后，在手机上选择当前窗口或全屏并确认系统授权。全屏会显示其他应用和通知。视频只在本地解码，无音频，工具不保存视频，也不逐帧发送给模型。
+
+```sh
+python3 examples/mirror/view.py
+# 播放时另开一个终端
+hmos mirror status
+hmos mirror reset-stats
+hmos mirror stop
+```
+
+共享开始后没有固定时限。关闭播放窗口、在手机上停止共享或调用 `hm_mirror` 的 `stop` 都可以结束。配对和授权各有 90 秒等待时间。设备断连、系统中断或持续积压会停止传输。设备命令按次选择 USB 或 Wi-Fi，正在播放的视频连接中断后需要重新配对。
+
+原生和 H5 诊断可以单独使用。`hm_diagnose` 支持持续采集、按游标读取摘要和停止。`hm_flow_run` 支持按用例执行，`hm_flow_report` 可按证据编号补查或比较两次结果。见[诊断与复测示例](docs/diagnostics/README.md)。
+
 ### 在腾讯视频搜索《诛仙》
 
 仓库带有可离线预览的搜索流程。它读取已安装应用的入口，等待首页的「搜索框」，定位当前可见的唯一 `TextInput`，输入片名后核对该控件的实际文本，再发送回车。输入框缺失、出现多个候选或读回的文字不符时，流程停在对应步骤。[搜索流程](examples/tencent-video/zhuxian.json)
@@ -99,15 +134,17 @@ cargo build --release --workspace --locked
 
 ## MCP 接入
 
-`hm-mcp` 通过 stdio JSON-RPC 提供本地工具。当前预览版 `v0.2.0-preview.3` 提供 19 个工具，支持精简读屏、区域 OCR 和自绘界面的连续点击。
+`hm-mcp` 通过 stdio JSON-RPC 提供本地工具。当前预览版 `v0.2.0-preview.4` 提供 21 个工具，支持精简读屏、区域 OCR 和自绘界面的连续点击。
 
 | 工具 | 用途 |
 | --- | --- |
 | `hm_status` | hdc/设备/租约状态 + 修复命令 |
 | `hm_capabilities` | 全部动作类型与字段（action_schema） |
 | `hm_apps`、`hm_app_info` | 过滤已安装包名，查看指定应用或前台应用的版本和启动入口 |
-| `hm_elements` | 读屏并登记快照，`since` 返回变化行和已移除的 ID。开发版可用 `query` 筛选，`brief:true` 只发送一份可定位的文字行 |
-| `hm_read_text` | 开发版对自绘界面按区域做本地 OCR，返回文字、置信度和原图像素框，可按关键词等待 |
+| `hm_elements` | 读屏并登记快照，`since` 返回变化行和已移除的 ID。可用 `query` 筛选，`brief:true` 只发送一份可定位的文字行 |
+| `hm_read_text` | 对自绘界面按区域做本地 OCR，返回文字、置信度和原图像素框，可按关键词等待 |
+| `hm_mirror` | 查看本机投屏统计、重置计数或停止共享。无法启动录屏或读取视频帧 |
+| `hm_diagnose` | `start` 开始采集，`read` 读取事件或证据，`stop` 结束。调试需要时可在启动时设置 `manual_stop:true` |
 | `hm_visual` | 取 JPEG 预览，在同一画面选多个目标。电脑按顺序点击，每步用新图核对，最后回传一张图和逐步耗时 |
 | `hm_run_steps` | 批量执行点击、输入、滑动、导航、应用启停和条件等待，返回逐步结果与末尾观测 |
 | `hm_screenshot` | 返回 PNG 图片，默认同时保存文件。支持 `save:false`、`max_width` 和相对原图的 `crop:[x,y,w,h]` |
@@ -115,10 +152,10 @@ cargo build --release --workspace --locked
 | `hm_dev_deploy` | 构建→安装→启动→等首屏→聚合报错 |
 | `hm_flow_list` | 列出已保存的 flow |
 | `hm_flow_info`、`hm_flow_report`、`hm_flow_update` | 查看步骤和输入、查最近运行结果、按需同步并索引流程库 |
-| `hm_flow_run` | 运行 flow（inputs / from / to / confirm / dry_run） |
+| `hm_flow_run` | 运行 Flow，可传 `diagnose` 与 `brief:true` 返回诊断摘要 |
 | `hm_flow_draft` | 草稿录制：reset 开始，不带参数导出 |
 | `hm_flow_publish` | 校验后发布 flow 到仓库 |
-| `hm_release` | 释放设备租约 |
+| `hm_release` | 释放设备租约并回收本 MCP 进程的实时诊断。独立播放器需单独停止 |
 
 按实际使用的客户端注册。下面两条命令分别显示 Codex 的 TOML 和 Claude Code 的 JSON 配置片段，去掉 `--print` 即可写入。
 
@@ -195,9 +232,12 @@ Phase 2 路线：`uitest` 常驻 daemon socket RPC（读屏 < 150ms）→ `Acces
 cargo test --workspace --locked
 cargo build --release --workspace --locked
 python3 tests/offline_device.py target/release
+python3 -B tests/auto_link.py target/release
 ```
 
 回归脚本在临时目录启动模拟 hdc，通过发行版 CLI 与 MCP 检查搜索、类别切换、截图、租约、部分执行和 Flow 报告，支持手机离线时运行。
+
+`auto_link.py` 在 macOS 上模拟 Wi-Fi 网卡和两台手机，覆盖插拔、短暂离线、拒绝错误设备和跨网连接、逐帧检查、租约与输入防重放。其他系统会跳过该脚本。
 
 开发版另有可复跑的读屏基准，使用同一组 120 个控件衡量 MCP 文本 token、传输字节、设备读屏次数和耗时。[对照设计与测量方法](docs/DESIGN.md)
 

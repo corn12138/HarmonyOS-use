@@ -1,0 +1,11 @@
+{
+  "version": 1,
+  "bundle": "com.example.webdebug",
+  "fixture": "form-empty-keyboard-open",
+  "web": {
+    "origin": "https://debug.example.invalid",
+    "path": "/form",
+    "test_id": "validate",
+    "expected_build": "web-fixture-a"
+  }
+}

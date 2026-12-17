@@ -91,7 +91,7 @@ pub fn deploy_project(project_root: &Path, hdc: &Hdc, target: Option<&str>, opti
                 steps,
                 first_screen: None,
                 hap_path: None,
-                logs: hilog::collect(hdc, target, 50).ok(),
+                logs: None,
             });
         }
     };
@@ -124,7 +124,7 @@ pub fn deploy_project(project_root: &Path, hdc: &Hdc, target: Option<&str>, opti
                 ok: false,
                 first_screen: None,
                 hap_path: Some(hap.display().to_string()),
-                logs: hilog::collect(hdc, target, 50).ok(),
+                logs: Some(hilog::collect_for_unverified_app(hdc, target)),
             });
         }
     }
@@ -148,7 +148,7 @@ pub fn deploy_project(project_root: &Path, hdc: &Hdc, target: Option<&str>, opti
                 ok: false,
                 first_screen: None,
                 hap_path: Some(hap.display().to_string()),
-                logs: hilog::collect(hdc, target, 50).ok(),
+                logs: Some(hilog::collect_for_unverified_app(hdc, target)),
             });
         }
     }
@@ -169,8 +169,8 @@ pub fn deploy_project(project_root: &Path, hdc: &Hdc, target: Option<&str>, opti
         std::thread::sleep(Duration::from_millis(500));
     }
 
-    // 5. 聚合日志与崩溃栈。
-    let logs = hilog::collect(hdc, target, 50).ok();
+    // 5. 聚合日志与崩溃栈（未核实具体进程实例时仅报告范围、计数和缺口）。
+    let logs = Some(hilog::collect_for_unverified_app(hdc, target));
     if first_screen.is_none() {
         steps.push(StepReport {
             step: "first_screen".into(),

@@ -1,6 +1,6 @@
 //! doctor：一条命令检测 hdc / 设备 / 授权 / uitest，直接给出可复制的修复命令。
 
-use crate::hdc::{Hdc, TargetState};
+use crate::hdc::{Hdc, TargetState, Transport};
 use serde::Serialize;
 
 #[derive(Debug, Clone, Serialize)]
@@ -17,6 +17,7 @@ pub struct DoctorReport {
     pub ok: bool,
     pub checks: Vec<Check>,
     pub target: Option<String>,
+    pub transport: Option<Transport>,
 }
 
 /// 执行全部体检项。不要求设备在线——逐项报告真实状态。
@@ -45,10 +46,22 @@ pub fn run(target: Option<&str>) -> DoctorReport {
     };
 
     let Some(hdc) = hdc else {
-        return DoctorReport { checks, ok: false, target: None };
+        return DoctorReport { checks, ok: false, target: None, transport: None };
     };
 
+    let mut transport = None;
     let selected = hdc.list_targets().and_then(|targets| {
+        if crate::transport::Pair::for_target(target)?.is_some() {
+            let (id, route) = hdc.select_route(target, &targets)?;
+            transport = Some(route);
+            checks.push(Check {
+                name: "device".into(),
+                ok: true,
+                detail: if route == Transport::Usb { "USB" } else { "Wi-Fi" }.into(),
+                fix: String::new(),
+            });
+            return Ok(id);
+        }
         for t in targets.iter().filter(|t| target.is_none_or(|id| id == t.serial)) {
             let fix = match t.state {
                 TargetState::Connected => "",
@@ -62,7 +75,9 @@ pub fn run(target: Option<&str>) -> DoctorReport {
                 fix: fix.into(),
             });
         }
-        crate::hdc::select_target(&targets, target)
+        let (id, route) = hdc.select_route(target, &targets)?;
+        transport = Some(route);
+        Ok(id)
     });
     let selected = match selected {
         Ok(id) => {
@@ -111,14 +126,19 @@ pub fn run(target: Option<&str>) -> DoctorReport {
             None
         }
     };
-    DoctorReport { ok: checks.iter().all(|c| c.ok), checks, target: selected }
+    DoctorReport { ok: checks.iter().all(|c| c.ok), checks, target: selected, transport }
 }
 
 impl DoctorReport {
     /// 首句结论 + 逐条修复命令的人类可读输出。
     pub fn render(&self) -> String {
         if self.ok {
-            return "环境就绪：hdc 已连接，设备读屏成功。".to_string();
+            let route = match self.transport {
+                Some(Transport::Usb) => "USB",
+                Some(Transport::Tcp) => "TCP",
+                _ => "hdc",
+            };
+            return format!("环境就绪，{route} 已连接，设备读屏成功。");
         }
         let mut out = String::from("环境未就绪，按顺序执行以下修复：\n");
         for c in &self.checks {

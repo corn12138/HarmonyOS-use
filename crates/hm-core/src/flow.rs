@@ -4,9 +4,14 @@
 //! 任何一步都不自动重试；已有变更生效后失败，只给出 `--from N` 的续跑提示。
 
 use crate::action::{parse_action, Action};
-use crate::batch::{run_batch_opts, Replay};
+use crate::batch::{run_configured, BatchOptions, Replay};
 use crate::device::Device;
+use crate::diagnose::{
+    extract_actual_watch, extract_expected_watch, match_watch_for_step, DiagnoseCase,
+    DiagnosticsReport, RunCollector, Verdict,
+};
 use crate::error::{FailureKind, HmError};
+use crate::hdc::Hdc;
 use crate::lease::{now_ms, LeaseManager};
 use crate::outcome::Outcome;
 use crate::session::Session;
@@ -273,6 +278,8 @@ pub struct FlowReport {
     pub total: usize,
     pub executed: usize,
     pub skipped: usize,
+    #[serde(default)]
+    pub attempted_actions: usize,
     pub applied_actions: usize,
     #[serde(skip_serializing_if = "Option::is_none")]
     pub failed_step: Option<usize>,
@@ -281,6 +288,8 @@ pub struct FlowReport {
     #[serde(skip_serializing_if = "Option::is_none")]
     pub resume_hint: Option<String>,
     pub elapsed_ms: u64,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub diagnostics: Option<DiagnosticsReport>,
     /// 成功设备步的可回放形式；默认不进草稿，`--record-trail` 时由调用方记录。
     #[serde(skip)]
     pub replays: Vec<Replay>,
@@ -290,9 +299,24 @@ impl FlowReport {
     pub fn compact(&self) -> String {
         let mut out = vec![self.headline.clone()];
         out.push(format!(
-            "executed={} skipped={} applied={} retry_safe={} · {}ms",
-            self.executed, self.skipped, self.applied_actions, self.retry_safe, self.elapsed_ms
+            "executed={} skipped={} attempted={} applied={} retry_safe={} · {}ms",
+            self.executed,
+            self.skipped,
+            self.attempted_actions,
+            self.applied_actions,
+            self.retry_safe,
+            self.elapsed_ms
         ));
+        if let Some(d) = &self.diagnostics {
+            out.push(format!(
+                "diagnose: run_id={} verdict={:?} layer={} expected={} actual={}",
+                d.run_id,
+                d.verdict,
+                d.layer,
+                d.expected.as_ref().map_or_else(|| "null".into(), Value::to_string),
+                d.actual.as_ref().map_or_else(|| "null".into(), Value::to_string),
+            ));
+        }
         if let Some(h) = &self.resume_hint {
             out.push(format!("resume: {h}"));
         }
@@ -309,7 +333,7 @@ struct EventLog<'a> {
 }
 
 impl EventLog<'_> {
-    fn emit(&mut self, event: &str, mut fields: Value) {
+    fn emit(&mut self, event: &str, mut fields: Value) -> u64 {
         let ts = now_ms();
         if let Value::Object(m) = &mut fields {
             m.insert("event".into(), event.into());
@@ -319,16 +343,43 @@ impl EventLog<'_> {
         }
         let _ = writeln!(self.file, "{fields}");
         (self.on_event)(&fields);
+        ts.saturating_sub(self.start_ms)
     }
 }
 
-/// 运行前拒绝（什么都没发送）的情况返回 Err；开始执行后的任何结局都在 FlowReport 里。
 #[allow(clippy::too_many_arguments)]
 pub fn run_flow(
     flow_id: &str,
     flow: &Flow,
     steps: &[Step],
     opts: &RunOptions,
+    sess: &mut Session,
+    dev: &dyn Device,
+    sleep: &dyn Fn(u64),
+    run_dir: &Path,
+    on_event: &mut dyn FnMut(&Value),
+) -> Result<FlowReport, HmError> {
+    run_flow_diagnosed(
+        flow_id, flow, steps, opts, None, None, None, sess, dev, sleep, run_dir, on_event,
+    )
+}
+
+pub struct DiagnoseRunCtx<'a> {
+    pub case: &'a DiagnoseCase,
+    pub hdc: Option<&'a Hdc>,
+    pub target: Option<&'a str>,
+}
+
+/// 运行前拒绝（什么都没发送）的情况返回 Err；开始执行后的任何结局都在 FlowReport 里。
+#[allow(clippy::too_many_arguments)]
+pub fn run_flow_diagnosed(
+    flow_id: &str,
+    flow: &Flow,
+    steps: &[Step],
+    opts: &RunOptions,
+    diag_ctx: Option<DiagnoseRunCtx<'_>>,
+    _reserved_hook: Option<()>,
+    _reserved_ext: Option<()>,
     sess: &mut Session,
     dev: &dyn Device,
     sleep: &dyn Fn(u64),
@@ -350,9 +401,16 @@ pub fn run_flow(
         ));
     }
     check_inputs(flow, steps, opts)?;
+    if let Some(ctx) = &diag_ctx {
+        ctx.case.validate_for_flow(flow, steps, opts, false, &sess.owner)?;
+    }
 
     std::fs::create_dir_all(run_dir).map_err(HmError::from_io)?;
     let start_ms = now_ms();
+    let run_name = run_dir
+        .file_name()
+        .map(|s| s.to_string_lossy().to_string())
+        .unwrap_or_else(|| run_id(start_ms));
     let mut log = EventLog {
         file: std::fs::File::create(run_dir.join("events.jsonl")).map_err(HmError::from_io)?,
         start_ms,
@@ -363,28 +421,82 @@ pub fn run_flow(
         json!({"flow": flow_id, "name": flow.name, "total": total, "from": opts.from, "to": to, "timeout_scale": opts.timeout_scale}),
     );
 
-    if opts.preflight {
-        if let Err(e) = dev.layout() {
-            log.emit("flow_end", json!({"ok": false, "error": e.kind.as_str(), "headline": e.headline, "preflight": true}));
-            return Err(e);
+    let starts_with_target_launch = diag_ctx.as_ref().is_some_and(|ctx| {
+        steps
+            .get(opts.from.saturating_sub(1))
+            .is_some_and(|s| matches!(&s.kind, StepKind::Device(Action::LaunchApp { app, .. }) if app == &ctx.case.bundle))
+    });
+    let mut collector = match &diag_ctx {
+        Some(ctx) => match RunCollector::start(
+            run_name,
+            flow_id,
+            flow,
+            ctx.case,
+            (opts.from, to),
+            starts_with_target_launch,
+            ctx.hdc,
+            ctx.target,
+            dev,
+        ) {
+            Ok(c) => Some(c),
+            Err(e) => {
+                log.emit("flow_end", json!({"ok": false, "error": e.kind.as_str(), "headline": e.headline, "preflight": true}));
+                return Err(e);
+            }
+        },
+        None => {
+            if opts.preflight {
+                if let Err(e) = dev.layout() {
+                    log.emit("flow_end", json!({"ok": false, "error": e.kind.as_str(), "headline": e.headline, "preflight": true}));
+                    return Err(e);
+                }
+            }
+            None
         }
-    }
+    };
 
+    let safe_diagnostics = collector.is_some();
     let mut executed = 0usize;
     let mut skipped = 0usize;
+    let mut attempted = 0usize;
     let mut applied = 0usize;
     let mut failure: Option<(usize, Outcome, String, Option<Value>)> = None;
     let mut replays = Vec::new();
+    let mut final_expected: Option<Value> = None;
+    let mut final_actual: Option<Value> = None;
+    let mut final_actual_reliable = false;
+    let mut pending_launch = None;
 
     for (i, step) in steps.iter().enumerate() {
         let n = i + 1;
         if n < opts.from || n > to {
             continue;
         }
-        log.emit("step_start", json!({"step": n, "action": step.describe()}));
+        let step_desc = if safe_diagnostics {
+            crate::redact::redact_text(&step.describe(), &[])
+        } else {
+            step.describe()
+        };
+        log.emit("step_start", json!({"step": n, "action": step_desc}));
+        if let Some(col) = collector.as_mut() {
+            col.before_step(n, step.mutates());
+        }
         let t0 = now_ms();
-        let (outcome, headline, error, replay) =
-            exec_step(step, opts, sess, dev, sleep, run_dir, &mut log);
+        let diagnose_bundle = collector.as_ref().map(|c| c.case.bundle.as_str());
+        let (outcome, headline, error, replay, last_layout, step_attempted) = exec_step(
+            step,
+            opts,
+            safe_diagnostics,
+            diagnose_bundle,
+            sess,
+            dev,
+            sleep,
+            run_dir,
+            &mut log,
+        );
+        if let Some(col) = collector.as_mut() {
+            col.after_step(n, step.mutates(), last_layout.as_ref());
+        }
         if let Some(mut r) = replay {
             // flow 里引用 input 的 type 步，录进草稿时仍保持 input 引用。
             if let Some(name) = &step.input {
@@ -393,23 +505,106 @@ pub fn run_flow(
             }
             replays.push(r);
         }
+        if step_attempted {
+            attempted += 1;
+        }
         let ok = outcome == Outcome::Applied;
         if ok && step.mutates() {
             applied += 1;
         }
+
+        if let Some(col) = collector.as_mut() {
+            let is_launch = matches!(&step.kind, StepKind::Device(Action::LaunchApp { .. }));
+            if is_launch && ok {
+                pending_launch = Some(n);
+            }
+            if ok && matches!(step.kind, StepKind::Device(Action::WaitFor { .. }))
+                && last_layout.as_ref().and_then(|l| l.bundle.as_ref()) == Some(&col.case.bundle)
+            {
+                pending_launch = None;
+            }
+            if !is_launch {
+                if let Some(l) = last_layout.as_ref() {
+                    match l.bundle.as_deref() {
+                        None => col.add_gap("window", "window_bundle_unverified", Some(n)),
+                        Some(fg) if fg != col.case.bundle => {
+                            col.add_gap("window", "target_window_mismatch", Some(n));
+                        }
+                        Some(_) => {}
+                    }
+                } else if let Some(detail) = error
+                    .as_ref()
+                    .and_then(|e| e.get("detail"))
+                    .and_then(Value::as_str)
+                {
+                    if detail == "target_window_mismatch" || detail == "window_bundle_unverified" {
+                        col.add_gap("window", detail, Some(n));
+                    }
+                }
+            }
+            match &step.kind {
+                StepKind::Device(Action::WaitFor { expect, .. }) => {
+                    if let Some(w) = match_watch_for_step(col.case, n, expect) {
+                        if let Some(exp) = extract_expected_watch(w, expect) {
+                            final_expected = Some(json!(exp));
+                        }
+                        match extract_actual_watch(last_layout.as_ref(), &col.case.bundle, w) {
+                            Ok(val) => {
+                                if col.env.initial_value.is_none() && applied == 0 {
+                                    col.env.initial_value = Some(val);
+                                }
+                                final_actual = Some(json!(val));
+                                final_actual_reliable = true;
+                                col.push_evidence(
+                                    Some(n),
+                                    "layout",
+                                    None,
+                                    None,
+                                    Some(json!(val)),
+                                    None,
+                                );
+                            }
+                            Err(gap_reason) => {
+                                final_actual = None;
+                                final_actual_reliable = false;
+                                col.add_gap("layout", gap_reason, Some(n));
+                            }
+                        }
+                    } else if let Some(l) = last_layout.as_ref() {
+                        let matched = l.bundle.as_deref() == Some(col.case.bundle.as_str());
+                        col.push_evidence(
+                            Some(n),
+                            "layout",
+                            Some("wait_for"),
+                            Some(outcome),
+                            None,
+                            Some(json!({"elements": l.elements.len(), "bundle_matched": matched})),
+                        );
+                    } else if !ok {
+                        col.add_gap("layout", "layout_read_failed", Some(n));
+                    }
+                }
+                StepKind::Device(a) => {
+                    col.push_evidence(Some(n), "action", Some(a.name()), Some(outcome), None, None);
+                }
+                _ => {}
+            }
+        }
+
         log.emit(
             "step_end",
             json!({
                 "step": n,
                 "ok": ok,
                 "outcome": outcome,
+                "attempted": step_attempted,
                 "retry_safe": outcome != Outcome::Unknown,
                 "elapsed_ms": now_ms().saturating_sub(t0),
                 "headline": headline,
                 "error": error.as_ref().and_then(|e| e.get("error")).cloned(),
             }),
         );
-        if opts.screenshot_each {
+        if opts.screenshot_each && !safe_diagnostics {
             let _ = dev.screenshot(&run_dir.join(format!("step-{n:03}.png")));
         }
         if ok {
@@ -434,7 +629,7 @@ pub fn run_flow(
 
     let elapsed_ms = now_ms().saturating_sub(start_ms);
     let run_dir_s = run_dir.display().to_string();
-    let report = match failure {
+    let mut report = match failure {
         None => FlowReport {
             ok: true,
             flow: flow_id.into(),
@@ -442,16 +637,20 @@ pub fn run_flow(
             total,
             executed,
             skipped,
+            attempted_actions: attempted,
             applied_actions: applied,
             failed_step: None,
             retry_safe: true,
             headline: format!("flow {flow_id} 完成：第 {}–{to} 步全部通过。", opts.from),
             resume_hint: None,
             elapsed_ms,
+            diagnostics: None,
             replays: vec![],
         },
         Some((n, outcome, headline, error)) => {
-            capture_failure(dev, run_dir, opts);
+            if !safe_diagnostics {
+                capture_failure(dev, run_dir, opts);
+            }
             let code = error
                 .as_ref()
                 .and_then(|e| e.get("error"))
@@ -484,19 +683,73 @@ pub fn run_flow(
                 total,
                 executed,
                 skipped,
+                attempted_actions: attempted,
                 applied_actions: applied,
                 failed_step: Some(n),
-                retry_safe: !unknown && applied == 0,
+                retry_safe: !unknown && applied == 0 && attempted == 0,
                 headline: h,
                 resume_hint,
                 elapsed_ms,
+                diagnostics: None,
                 replays: vec![],
             }
         }
     };
-    log.emit(
+    if let Some(mut col) = collector {
+        // 启动回执不能替代启动后对目标窗口的独立断言，暂停或标记也不能补足证据。
+        if let Some(n) = pending_launch.filter(|_| report.ok) {
+            col.add_gap("window", "launch_readback_missing", Some(n));
+            report.headline = format!("第 {n} 步启动已发送，缺少后续 wait_for 验证。");
+            report.retry_safe = false;
+        }
+        let has_win_gap = col.has_window_gap();
+        let (verdict, layer, precond, actual_out) = if report.ok && !has_win_gap {
+            (Verdict::Pass, "ui", Some(true), final_actual)
+        } else if has_win_gap {
+            let fstep = report.failed_step.unwrap_or(1);
+            let pre = Some(fstep > opts.from || attempted > 0);
+            (Verdict::Inconclusive, "window", pre, None)
+        } else {
+            let fstep = report.failed_step.unwrap_or(1);
+            let pre = Some(fstep > opts.from || attempted > 0);
+            if !report.retry_safe && applied == 0 && attempted > 0 {
+                (Verdict::Inconclusive, "transport", pre, None)
+            } else if final_actual_reliable {
+                (Verdict::Fail, "ui", pre, final_actual)
+            } else {
+                (Verdict::Inconclusive, "ui", pre, None)
+            }
+        };
+        if attempted > 0 {
+            report.retry_safe = false;
+        }
+        let diag = col.finish(
+            verdict,
+            layer,
+            report.failed_step,
+            precond,
+            final_expected,
+            actual_out,
+            attempted,
+            applied,
+            report.retry_safe,
+            None,
+            run_dir,
+        );
+        if diag.verdict != Verdict::Pass {
+            report.ok = false;
+        }
+        report.diagnostics = Some(diag);
+    }
+    report.elapsed_ms = log.emit(
         "flow_end",
-        json!({"ok": report.ok, "failed_step": report.failed_step, "applied_actions": applied, "retry_safe": report.retry_safe}),
+        json!({
+            "ok": report.ok,
+            "failed_step": report.failed_step,
+            "attempted_actions": report.attempted_actions,
+            "applied_actions": applied,
+            "retry_safe": report.retry_safe
+        }),
     );
     Ok(FlowReport { replays, ..report })
 }
@@ -523,27 +776,30 @@ fn scaled(ms: u64, scale: f64) -> u64 {
     (ms as f64 * scale.max(0.1)).round() as u64
 }
 
+#[allow(clippy::too_many_arguments)]
 fn exec_step(
     step: &Step,
     opts: &RunOptions,
+    safe_diagnostics: bool,
+    diagnose_bundle: Option<&str>,
     sess: &mut Session,
     dev: &dyn Device,
     sleep: &dyn Fn(u64),
     run_dir: &Path,
     log: &mut EventLog,
-) -> (Outcome, String, Option<Value>, Option<Replay>) {
+) -> (Outcome, String, Option<Value>, Option<Replay>, Option<crate::uitest::Layout>, bool) {
     match &step.kind {
         StepKind::Pause { ms } => {
             sleep(scaled(*ms, opts.timeout_scale));
-            (Outcome::Applied, format!("暂停 {ms}ms"), None, None)
+            (Outcome::Applied, format!("暂停 {ms}ms"), None, None, None, false)
         }
         StepKind::Mark { name } => {
             log.emit("mark", json!({"name": name}));
-            (Outcome::Applied, format!("mark {name}"), None, None)
+            (Outcome::Applied, format!("mark {name}"), None, None, None, false)
         }
         StepKind::Screenshot { name } => match dev.screenshot(&run_dir.join(format!("{name}.png"))) {
-            Ok(()) => (Outcome::Applied, format!("已截图 {name}.png"), None, None),
-            Err(e) => (Outcome::Rejected, e.headline.clone(), Some(e.to_json()), None),
+            Ok(()) => (Outcome::Applied, format!("已截图 {name}.png"), None, None, None, false),
+            Err(e) => (Outcome::Rejected, e.headline.clone(), Some(e.to_json()), None, None, false),
         },
         StepKind::Device(action) => {
             let mut action = action.clone();
@@ -553,9 +809,21 @@ fn exec_step(
             if let Action::WaitFor { timeout_ms, .. } = &mut action {
                 *timeout_ms = scaled(*timeout_ms, opts.timeout_scale);
             }
-            let r = run_batch_opts(sess, dev, std::slice::from_ref(&action), sleep, false);
+            let r = run_configured(
+                sess,
+                dev,
+                std::slice::from_ref(&action),
+                sleep,
+                BatchOptions {
+                    observe: false,
+                    settle_ms: 0,
+                    brief: false,
+                    safe_diagnostics,
+                    diagnose_bundle: diagnose_bundle.map(str::to_string),
+                },
+            );
             let s = r.steps.into_iter().next().expect("单步批次必有一个结果");
-            (s.outcome, s.headline, s.error, s.replay)
+            (s.outcome, s.headline, s.error, s.replay, s.last_layout, s.attempted_mutation)
         }
     }
 }

@@ -1,8 +1,10 @@
 pub mod action;
 pub mod apps;
 pub mod batch;
+pub mod brief;
 pub mod deploy;
 pub mod device;
+pub mod diagnose;
 pub mod draft;
 pub mod doctor;
 pub mod driver;
@@ -12,12 +14,17 @@ mod flow_history;
 pub mod hdc;
 pub mod hilog;
 pub mod lease;
+pub mod live_diag;
+pub mod mirror;
 pub mod outcome;
 pub mod read_text;
+pub mod redact;
 pub mod screenshot;
 pub mod session;
+pub mod transport;
 pub mod uitest;
 pub mod visual;
+pub mod web_diag;
 
 pub use error::{FailureKind, HmError};
 pub use hdc::Hdc;

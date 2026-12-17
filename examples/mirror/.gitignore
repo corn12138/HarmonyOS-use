@@ -1,0 +1,11 @@
+.hvigor/
+.cxx/
+.cache/
+build/
+oh_modules/
+local.properties
+*.p12
+*.p7b
+*.cer
+*.csr
+signing/

@@ -1,7 +1,7 @@
 param(
     [ValidateSet('codex','claude-code','claude-desktop','deepseek-harness','antigravity','generic')]
     [string]$Client,
-    [string]$Version = 'v0.2.0-preview.3',
+    [string]$Version = 'v0.2.0-preview.4',
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'HarmonyOS-use'),
     [string]$FromDir,
     [switch]$NoPath

@@ -1,0 +1,8 @@
+{
+  "version": 1,
+  "bundle": "com.example.devlogquantity",
+  "fixture": "counter-start-9",
+  "watch": [
+    { "step": 3, "element_kind": "Text", "label_prefix": "数量 ", "value": "integer" }
+  ]
+}

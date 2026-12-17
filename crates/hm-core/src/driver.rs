@@ -145,11 +145,25 @@ impl<'a> UiDriver<'a> {
         // 文件名由宿主机随机创建；并发截图及失败重试都不会读取上一次的图片。
         let filename = temp.path().file_name().unwrap().to_string_lossy();
         let remote = format!("/data/local/tmp/{filename}");
-        let received = self.sh(&format!("{command} {remote}")).and_then(|_| {
-            self.hdc.file_recv(self.target.as_deref(), &remote, &temp.path().to_string_lossy())
-        });
-        let _ = self.sh(&format!("rm -f {remote}"));
-        received?;
+        let capture = format!("{command} {remote}");
+        let remove = format!("rm -f {remote}");
+        let local = temp.path().to_string_lossy();
+        if let Some(pair) = crate::transport::Pair::for_target(self.target.as_deref())? {
+            // 这三步只涉及本帧的随机文件。校验一次后在同一条路径完成，断线才重新选路。
+            pair.with_route(self.hdc, true, |id| {
+                let received = self.hdc.direct(&["-t", id, "shell", &capture]).and_then(|_| {
+                    self.hdc.direct(&["-t", id, "file", "recv", &remote, &local])
+                });
+                let _ = self.hdc.direct(&["-t", id, "shell", &remove]);
+                received
+            })?;
+        } else {
+            let received = self.sh(&capture).and_then(|_| {
+                self.hdc.file_recv(self.target.as_deref(), &remote, &local)
+            });
+            let _ = self.sh(&remove);
+            received?;
+        }
         std::fs::read(temp.path()).map_err(HmError::from_io)
     }
 }

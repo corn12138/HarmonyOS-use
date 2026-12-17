@@ -18,6 +18,28 @@ PLATFORMS = {
 }
 
 
+def copy_support_files(destination):
+    # Local builds can contain device-bound signing files and recordings next to the examples.
+    paths = subprocess.check_output([
+        "git", "ls-files", "--cached", "-z", "--", "README.md", "LICENSE", "docs", "skills",
+        "examples", "tests", "scripts/ai_verify.py",
+    ], cwd=ROOT).decode("utf-8").split("\0")
+    for name in filter(None, paths):
+        path = Path(name)
+        source = ROOT / path
+        if (not source.is_file() or source.is_symlink() or not source.resolve().is_relative_to(ROOT)
+                or path.suffix.lower() in {".hap", ".p12", ".p7b", ".key", ".pem", ".cer", ".csr"}
+                or {"build", ".hvigor", "oh_modules", "signing", "__pycache__"}.intersection(path.parts)):
+            raise RuntimeError(f"Review unexpected release file {name}")
+        output = destination / path
+        output.parent.mkdir(parents=True, exist_ok=True)
+        shutil.copyfile(source, output)
+    for name in ("LICENSE", "README.md", "scripts/ai_verify.py", "examples/mirror/view.py",
+                 "examples/mirror/monitor.py", "examples/mirror/build.sh", "examples/mirror/README.md"):
+        if not (destination / name).is_file():
+            raise RuntimeError(f"Missing release file {name}")
+
+
 def notices(destination, metadata):
     destination.mkdir()
     used = {node["id"] for node in metadata["resolve"]["nodes"]}
@@ -58,10 +80,7 @@ def main():
         for name in ["hmos", "hm-mcp"]:
             filename = name + (".exe" if windows else "")
             shutil.copy2(args.bin_dir / filename, files / filename)
-        for name in ["README.md", "LICENSE"]:
-            shutil.copyfile(ROOT / name, files / name)
-        for name in ["docs", "skills", "examples", "tests"]:
-            shutil.copytree(ROOT / name, files / name, ignore=shutil.ignore_patterns("__pycache__", ".DS_Store", "*.pyc"))
+        copy_support_files(files)
         notices(files / "licenses", json.loads(meta))
         archive = args.out / (stem + (".zip" if windows else ".tar.gz"))
         paths = sorted(p for p in files.rglob("*") if p.is_file())
@@ -75,7 +94,7 @@ def main():
                     info = bundle.gettarinfo(str(path), arcname=path.relative_to(files).as_posix())
                     info.uid = info.gid = 0
                     info.uname = info.gname = ""
-                    info.mode = 0o755 if path.name in ("hmos", "hm-mcp") else 0o644
+                    info.mode = 0o755 if path.name in ("hmos", "hm-mcp", "build.sh") else 0o644
                     with path.open("rb") as source:
                         bundle.addfile(info, source)
         digest = hashlib.sha256(archive.read_bytes()).hexdigest()

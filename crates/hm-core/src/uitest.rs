@@ -190,7 +190,7 @@ fn read_node<'a>(
     let scrollable = get("scrollable") == Some("true");
     let class = attr(&["type", "class"]);
     let class = if class.is_empty() { default_class } else { class };
-    let editable = matches!(class, "TextInput" | "TextArea" | "Search");
+    let editable = matches!(class, "TextInput" | "TextArea" | "Search" | "Web" | "ArkWeb");
     if text.is_empty()
         && hint.is_empty()
         && description.is_empty()

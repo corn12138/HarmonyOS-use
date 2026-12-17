@@ -502,13 +502,31 @@ pub fn resolve_label<'a>(
     Err(HmError::element_missing(format!("label=\"{label}\"{scope} 不在当前界面")))
 }
 
-/// 失败文案里列出可见 label，帮 Agent 不重新读屏也能改参数。
+pub fn is_editable_class(class: &str) -> bool {
+    ["TextInput", "TextArea", "Search", "TextField"]
+        .iter()
+        .any(|k| class.contains(k))
+}
+
+/// 失败文案里列出可见 label，帮 Agent 不重新读屏也能改参数（排除可编辑输入框正文并脱敏）。
 pub fn visible_labels(elements: &[Element], limit: usize) -> String {
-    let mut seen: Vec<&str> = Vec::new();
+    let mut seen: Vec<String> = Vec::new();
     for e in elements {
-        let l = e.label();
-        if !l.is_empty() && !seen.contains(&l) {
-            seen.push(l);
+        let raw = if is_editable_class(&e.class) {
+            [&e.hint, &e.description, &e.identifier]
+                .into_iter()
+                .find(|s| !s.is_empty())
+                .map(String::as_str)
+                .unwrap_or("")
+        } else {
+            e.label()
+        };
+        if raw.is_empty() {
+            continue;
+        }
+        let clean = crate::redact::redact_text(raw, &[]);
+        if !clean.is_empty() && !seen.contains(&clean) {
+            seen.push(clean);
         }
         if seen.len() >= limit {
             break;

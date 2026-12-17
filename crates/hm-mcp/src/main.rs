@@ -20,6 +20,7 @@ fn main() {
     let target = std::env::var("HMOS_TARGET").ok();
     let session = Arc::new(Mutex::new(Session::new(&owner, target.as_deref())));
     let mut visual = hm_core::visual::VisualSession::default();
+    let mut live_diag = hm_core::live_diag::LiveDiagnoseManager::default();
     for line in stdin.lock().lines() {
         let Ok(line) = line else { break };
         if line.trim().is_empty() {
@@ -37,7 +38,7 @@ fn main() {
             continue;
         }
         let params = req.get("params").cloned().unwrap_or(Value::Null);
-        let resp = match dispatch(method, &params, &session, &mut visual) {
+        let resp = match dispatch(method, &params, &session, &mut visual, &mut live_diag) {
             Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
             Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
         };
@@ -45,6 +46,7 @@ fn main() {
         let _ = writeln!(out, "{resp}");
         let _ = out.flush();
     }
+    live_diag.shutdown_all();
     let _ = tool_release(&session);
 }
 
@@ -53,6 +55,7 @@ fn dispatch(
     params: &Value,
     session: &Arc<Mutex<Session>>,
     visual: &mut hm_core::visual::VisualSession,
+    live_diag: &mut hm_core::live_diag::LiveDiagnoseManager,
 ) -> Result<Value, Value> {
     Ok(match method {
         "initialize" => json!({
@@ -62,7 +65,7 @@ fn dispatch(
         }),
         "ping" => json!({}),
         "tools/list" => json!({ "tools": tool_defs() }),
-        "tools/call" => call_tool(params, session, visual),
+        "tools/call" => call_tool(params, session, visual, live_diag),
         other => return Err(json!({ "code": -32601, "message": format!("未知方法 {other}") })),
     })
 }
@@ -71,6 +74,7 @@ fn call_tool(
     params: &Value,
     session: &Arc<Mutex<Session>>,
     visual: &mut hm_core::visual::VisualSession,
+    live_diag: &mut hm_core::live_diag::LiveDiagnoseManager,
 ) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return tool_error("缺少工具名");
@@ -78,6 +82,13 @@ fn call_tool(
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
     let result = match name {
         "hm_status" => tool_status(session),
+        "hm_mirror" => {
+            if args.as_object().map(|o| o.len()) != Some(1) || !args["op"].is_string() {
+                return tool_error("投屏控制只接受 op 字段");
+            }
+            hm_core::mirror::control(args["op"].as_str().unwrap_or_default())
+                .map(|data| structured(data.to_string(), data, true))
+        }
         "hm_capabilities" => {
             let data = action::capabilities();
             Ok(structured(data.to_string(), data, true))
@@ -86,18 +97,20 @@ fn call_tool(
         "hm_elements" => tool_elements(&args, session),
         "hm_read_text" => tool_read_text(&args, session),
         "hm_visual" => tool_visual(&args, session, visual),
-        "hm_run_steps" => tool_run_steps(&args, session),
+        "hm_run_steps" => tool_run_steps(&args, session, live_diag),
         "hm_screenshot" => tool_screenshot(&args, session),
-        "hm_debug_logs" => tool_debug_logs(&args, session).map(text_result),
+        "hm_debug_logs" => tool_debug_logs(&args, session),
+        "hm_diagnose" => tool_diagnose(&args, session, live_diag),
         "hm_dev_deploy" => tool_dev_deploy(&args, session),
         "hm_flow_list" => tool_flow_list(&args).map(text_result),
         "hm_flow_info" => tool_flow_info(&args),
         "hm_flow_report" | "hm_flow_update" => tool_flow_history(name, &args),
-        "hm_flow_run" => tool_flow_run(&args, session).map(text_result),
+        "hm_flow_run" => tool_flow_run(&args, session),
         "hm_flow_draft" => tool_flow_draft(&args, session).map(text_result),
         "hm_flow_publish" => tool_flow_publish(&args).map(text_result),
         "hm_release" => {
             visual.clear();
+            live_diag.shutdown_all();
             tool_release(session).map(text_result)
         }
         other => return tool_error(&format!("未知工具 {other}")),
@@ -117,8 +130,13 @@ fn structured(text: String, data: Value, ok: bool) -> Value {
 }
 
 fn device_for<'a>(hdc: &'a Hdc, sess: &mut Session) -> Result<UiDriver<'a>, HmError> {
-    // 连接一旦选定真机，拔线时应报告离线，不能把下一条输入发给另一台设备。
+    // 会话固定到同一台设备，切换传输路径时也不能将输入发给其他手机。
     sess.target = Some(hdc.select_target(sess.target.as_deref())?);
+    Ok(UiDriver::new(hdc, sess.target.as_deref()))
+}
+
+fn capture_device_for<'a>(hdc: &'a Hdc, sess: &mut Session) -> Result<UiDriver<'a>, HmError> {
+    sess.target = Some(hm_core::transport::capture_target(hdc, sess.target.as_deref())?);
     Ok(UiDriver::new(hdc, sess.target.as_deref()))
 }
 
@@ -140,7 +158,7 @@ fn tool_status(session: &Arc<Mutex<Session>>) -> Result<Value, HmError> {
         .map_or_else(|| "空闲".into(), |l| format!("{} ({} ms)", l.owner, l.remaining_ms()));
     Ok(structured(
         format!("{}\nlease: {summary}", report.render()),
-        json!({"ok":report.ok,"target":report.target,"checks":report.checks,"lease":lease,"owner":sess.owner}),
+        json!({"ok":report.ok,"target":report.target,"transport":report.transport,"checks":report.checks,"lease":lease,"owner":sess.owner}),
         true,
     ))
 }
@@ -195,30 +213,60 @@ fn tool_read_text(args: &Value, session: &Arc<Mutex<Session>>) -> Result<Value, 
     ))
 }
 
-fn tool_run_steps(args: &Value, session: &Arc<Mutex<Session>>) -> Result<Value, HmError> {
+fn tool_run_steps(
+    args: &Value,
+    session: &Arc<Mutex<Session>>,
+    live_diag: &hm_core::live_diag::LiveDiagnoseManager,
+) -> Result<Value, HmError> {
     let steps = action::parse_steps(args)?;
     let options = hm_core::batch::BatchOptions::parse(args)?;
+    let brief = options.brief;
     let hdc = Hdc::detect()?;
     let mut sess = session.lock().unwrap();
     let dev = device_for(&hdc, &mut sess)?;
-    let report = hm_core::batch::run_configured(
+    let owner = sess.owner.clone();
+    let record = |step: hm_core::batch::StepWindows<'_>| {
+        live_diag.record_session_step(&owner, dev.target.as_deref(), step);
+    };
+    let report = hm_core::batch::run_traced(
         &mut sess,
         &dev,
         &steps,
         &|ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
         options,
+        if live_diag.tracing() { Some(&record) } else { None },
     );
     hm_core::draft::DraftLog::record_if_active(
         &sess.owner,
         report.steps.iter().filter_map(|s| s.replay.as_ref()),
     );
-    if options.brief {
+    if brief {
         Ok(
             json!({"content":[{"type":"text","text":report.brief_text(&sess)}],"isError":!report.ok}),
         )
     } else {
         Ok(structured(report.compact(), json!(report), report.ok))
     }
+}
+
+fn tool_diagnose(
+    args: &Value,
+    session: &Arc<Mutex<Session>>,
+    live_diag: &mut hm_core::live_diag::LiveDiagnoseManager,
+) -> Result<Value, HmError> {
+    // 采集与增量读不占用会话锁等待设备，也不抢占设备租约。
+    let (owner, pinned) = {
+        let sess = session.lock().unwrap();
+        (sess.owner.clone(), sess.target.clone())
+    };
+    let (data, new_target) = live_diag.handle(args, &owner, pinned.as_deref())?;
+    if let Some(serial) = new_target {
+        let mut sess = session.lock().unwrap();
+        if sess.target.is_none() {
+            sess.target = Some(serial);
+        }
+    }
+    Ok(structured(data.to_string(), data, true))
 }
 
 fn tool_screenshot(args: &Value, session: &Arc<Mutex<Session>>) -> Result<Value, HmError> {
@@ -250,7 +298,7 @@ fn tool_screenshot(args: &Value, session: &Arc<Mutex<Session>>) -> Result<Value,
     };
     options.validate()?;
     let hdc = Hdc::detect()?;
-    let dev = device_for(&hdc, &mut session.lock().unwrap())?;
+    let dev = capture_device_for(&hdc, &mut session.lock().unwrap())?;
     let png = dev.screenshot_png(options)?;
     let mut content = Vec::new();
     if save {
@@ -272,7 +320,7 @@ fn tool_visual(
     let request = serde_json::from_value(args.clone()).map_err(HmError::from_json)?;
     let hdc = Hdc::detect()?;
     let mut sess = session.lock().unwrap();
-    let dev = device_for(&hdc, &mut sess)?;
+    let dev = capture_device_for(&hdc, &mut sess)?;
     let target = dev.target.as_deref().ok_or_else(HmError::no_device)?;
     let mut try_native = true;
     let report = visual.run(
@@ -296,15 +344,13 @@ fn tool_visual(
     Ok(json!({"content":content,"isError":report.stop.is_some()}))
 }
 
-fn tool_debug_logs(args: &Value, session: &Arc<Mutex<Session>>) -> Result<String, HmError> {
+fn tool_debug_logs(args: &Value, session: &Arc<Mutex<Session>>) -> Result<Value, HmError> {
+    let query = hm_core::hilog::LogQuery::from_json(args)?;
     let hdc = Hdc::detect()?;
-    let limit = args.get("limit").and_then(Value::as_u64).unwrap_or(30) as usize;
     let dev = device_for(&hdc, &mut session.lock().unwrap())?;
-    let report = hm_core::hilog::collect(&hdc, dev.target.as_deref(), limit)?;
-    if report.is_clean() {
-        return Ok("日志干净：无错误级输出，无崩溃文件。".to_string());
-    }
-    Ok(report.compact())
+    let report = hm_core::hilog::collect_with_query(&hdc, dev.target.as_deref(), &query)?;
+    let ok = !report.all_unavailable();
+    Ok(structured(report.compact(), json!(report), ok))
 }
 
 fn tool_dev_deploy(args: &Value, session: &Arc<Mutex<Session>>) -> Result<Value, HmError> {
@@ -358,8 +404,13 @@ fn tool_flow_list(args: &Value) -> Result<String, HmError> {
         .join("\n"))
 }
 
-fn tool_flow_run(args: &Value, session: &Arc<Mutex<Session>>) -> Result<String, HmError> {
-    use hm_core::flow::{plan_text, run_flow, validate, FlowStore, RunOptions};
+fn wants_brief(args: &Value) -> Result<bool, HmError> {
+    args.get("brief").map_or(Some(false), Value::as_bool)
+        .ok_or_else(|| HmError::invalid_action("brief 必须是布尔值。", ""))
+}
+
+fn tool_flow_run(args: &Value, session: &Arc<Mutex<Session>>) -> Result<Value, HmError> {
+    use hm_core::flow::{plan_text, run_flow, run_flow_diagnosed, validate, DiagnoseRunCtx, FlowStore, RunOptions};
     let id_arg = args.get("flow").and_then(Value::as_str).ok_or_else(|| {
         HmError::invalid_action("缺少 flow 参数（`<category>/<slug>` 或文件路径）。", "")
     })?;
@@ -367,6 +418,7 @@ fn tool_flow_run(args: &Value, session: &Arc<Mutex<Session>>) -> Result<String, 
     let (id, f) = store.load(id_arg)?;
     let steps = validate(&f)?;
     let u = |k: &str| args.get(k).and_then(Value::as_u64).map(|v| v as usize);
+    let record_trail = args.get("record_trail").and_then(Value::as_bool).unwrap_or(false);
     let opts = RunOptions {
         from: u("from").unwrap_or(1),
         to: u("to"),
@@ -386,15 +438,67 @@ fn tool_flow_run(args: &Value, session: &Arc<Mutex<Session>>) -> Result<String, 
             })
             .unwrap_or_default(),
     };
+    let diag_case = match args.get("diagnose") {
+        Some(v) if !v.is_null() => {
+            let owner = session.lock().unwrap().owner.clone();
+            let c = hm_core::diagnose::DiagnoseCase::from_value(v)?;
+            c.validate_for_flow(&f, &steps, &opts, record_trail, &owner)?;
+            Some(c)
+        }
+        _ => None,
+    };
+    let brief = wants_brief(args)?;
+    if brief && diag_case.is_none() {
+        return Err(HmError::invalid_action("精简诊断需要 diagnose 配置。", ""));
+    }
     if args.get("dry_run").and_then(Value::as_bool).unwrap_or(false) {
-        return Ok(format!(
+        return Ok(text_result(format!(
             "dry-run {id}\n{}",
             plan_text(&steps, opts.from, opts.to.unwrap_or(steps.len()))
-        ));
+        )));
     }
     let hdc = Hdc::detect()?;
     let mut sess = session.lock().unwrap();
     let dev = device_for(&hdc, &mut sess)?;
+    if let Some(case) = &diag_case {
+        let serial = dev.target.as_deref().ok_or_else(HmError::no_device)?;
+        LeaseManager::new()?.check_free_or_owned(serial, &sess.owner)?;
+        let mut ephemeral = Session::new(&sess.owner, Some(serial));
+        let run_dir = FlowStore::new_run_dir(&id)?;
+        let ctx = DiagnoseRunCtx {
+            case,
+            hdc: Some(&hdc),
+            target: Some(serial),
+        };
+        let report = run_flow_diagnosed(
+            &id,
+            &f,
+            &steps,
+            &opts,
+            Some(ctx),
+            None,
+            None,
+            &mut ephemeral,
+            &dev,
+            &|ms| std::thread::sleep(std::time::Duration::from_millis(ms)),
+            &run_dir,
+            &mut |_| {},
+        )?;
+        let mut data = json!(report);
+        if brief {
+            let summary = hm_core::brief::report(&data);
+            return Ok(structured(summary.to_string(), summary, report.ok));
+        }
+        if !report.ok {
+            data["error"] = json!("invalid_action");
+            data["next_step"] = json!(if report.retry_safe {
+                "修正后可重跑。"
+            } else {
+                "按 resume 提示用 from 续跑，不要从头重跑。"
+            });
+        }
+        return Ok(structured(report.compact(), data, report.ok));
+    }
     let run_dir = FlowStore::new_run_dir(&id)?;
     let report = run_flow(
         &id,
@@ -407,11 +511,11 @@ fn tool_flow_run(args: &Value, session: &Arc<Mutex<Session>>) -> Result<String, 
         &run_dir,
         &mut |_| {},
     )?;
-    if args.get("record_trail").and_then(Value::as_bool).unwrap_or(false) {
+    if record_trail {
         hm_core::draft::DraftLog::record_if_active(&sess.owner, &report.replays);
     }
     if report.ok {
-        Ok(report.compact())
+        Ok(text_result(report.compact()))
     } else {
         Err(HmError::new(
             hm_core::error::FailureKind::InvalidAction,
@@ -488,9 +592,37 @@ fn tool_flow_history(name: &str, args: &Value) -> Result<Value, HmError> {
     let report = if name == "hm_flow_update" {
         store.update()?
     } else {
-        store.latest_report(
-            args["flow"].as_str().ok_or_else(|| HmError::invalid_action("缺少 flow", ""))?,
-        )?
+        let flow = args["flow"]
+            .as_str()
+            .ok_or_else(|| HmError::invalid_action("缺少 flow", ""))?;
+        let run = args
+            .get("run")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| HmError::invalid_action("run 需要字符串。", ""))
+            })
+            .transpose()?;
+        let compare_to = args
+            .get("compare_to")
+            .filter(|v| !v.is_null())
+            .map(|v| {
+                v.as_str()
+                    .ok_or_else(|| HmError::invalid_action("compare_to 需要字符串。", ""))
+            })
+            .transpose()?;
+        let brief = wants_brief(args)?;
+        let report = store.report(flow, run, compare_to)?;
+        if let Some(seq) = args.get("evidence_seq") {
+            if brief || run.is_none() || compare_to.is_some() {
+                return Err(HmError::invalid_action("补查证据需指定 run，不能同时使用 brief 或 compare_to。", ""));
+            }
+            hm_core::brief::evidence(&report, seq.as_u64().unwrap_or(0))?
+        } else if brief {
+            hm_core::brief::report(&report)
+        } else {
+            report
+        }
     };
     Ok(structured(report.to_string(), report, true))
 }
@@ -518,6 +650,10 @@ fn tool_defs() -> Value {
     let obj = |name: &str, desc: &str, schema: Value| json!({ "name": name, "description": desc, "inputSchema": schema });
     json!([
         obj("hm_status", "检测 hdc/设备/租约状态，返回修复命令", json!({"type":"object","properties":{}})),
+        obj("hm_mirror", "控制本机已授权的投屏。status 只读统计，reset-stats 重置统计，stop 请求结束共享。不会启动采集或返回图像。", json!({
+            "type":"object","additionalProperties":false,"required":["op"],
+            "properties":{"op":{"type":"string","enum":["status","reset-stats","stop"]}}
+        })),
         obj("hm_capabilities", "列出全部动作类型与字段（action_schema）", json!({"type":"object","properties":{}})),
         obj("hm_apps", "查找已安装的包名", json!({"type":"object","properties":{"filter":{"type":"string"}}})),
         obj("hm_app_info", "查询安装版本和启动入口，省略 bundle 时查询前台应用", json!({"type":"object","properties":{"bundle":{"type":"string"}}})),
@@ -543,7 +679,32 @@ fn tool_defs() -> Value {
         obj("hm_screenshot", "返回 PNG 并保存到 dir（默认当前目录），save=false 仅返回图片", json!({"type":"object","properties":{
             "dir":{"type":"string"},"save":{"type":"boolean","default":true},"max_width":{"type":"integer","minimum":1},
             "crop":{"type":"array","items":{"type":"number"},"minItems":4,"maxItems":4}}})),
-        obj("hm_debug_logs", "聚合 hilog 错误与 faultlog 崩溃栈", json!({"type":"object","properties":{"limit":{"type":"integer"}}})),
+        obj("hm_debug_logs", "按已核实的进程与设备端 Unix 毫秒区间聚合 hilog 错误与 faultlog 崩溃栈", json!({
+            "type":"object",
+            "additionalProperties":false,
+            "properties":{
+                "pid":{"type":"integer","minimum":1},
+                "since_ms":{"type":"integer","minimum":0},
+                "until_ms":{"type":"integer","minimum":1},
+                "limit":{"type":"integer","minimum":0,"maximum":500,"default":30}
+            }
+        })),
+        obj("hm_diagnose", "实时按序增量诊断：start 核实实例并启动本地有界采集（最多 512 条/1 MiB），read 按 after_seq 游标非消费式读取新增证据或按 evidence_seq 补查单条，stop 结束并回收资源。", json!({
+            "type":"object",
+            "additionalProperties":false,
+            "properties":{
+                "op":{"type":"string","enum":["start","read","stop"]},
+                "diagnose":{"type":"object","description":"op=start 时传入诊断配置"},
+                "manual_stop":{"type":"boolean","description":"start 时设为 true 可取消空闲超时。通过 stop、hm_release 或结束 MCP 连接回收。"},
+                "run_id":{"type":"string","description":"op=read/stop 时传入 start 返回的 run_id"},
+                "after_seq":{"type":"integer","minimum":0,"description":"op=read 游标，只返回 seq > after_seq 的事件"},
+                "brief":{"type":"boolean","description":"read 返回限长摘要，保留游标及证据编号"},
+                "wait_ms":{"type":"integer","minimum":0,"maximum":10000,"description":"read 等待新事件的最长毫秒数"},
+                "limit":{"type":"integer","minimum":1,"maximum":200,"default":20},
+                "evidence_seq":{"type":"integer","minimum":1,"description":"按证据编号补查单条证据（禁止传本地路径）"}
+            },
+            "required":["op"]
+        })),
         obj("hm_dev_deploy", "一键构建→安装→启动→等首屏→聚合报错", json!({
             "type":"object",
             "properties":{"project":{"type":"string"},"bundle":{"type":"string"},"ability":{"type":"string"},"hap":{"type":"string"}},
@@ -553,7 +714,18 @@ fn tool_defs() -> Value {
             "type":"object","properties":{"app":{"type":"string"},"category":{"type":"string"}}
         })),
         obj("hm_flow_update", "显式同步 Flow 仓库并重新索引", json!({"type":"object","properties":{}})),
-        obj("hm_flow_report", "查看最近一次运行的结果和失败事件", json!({"type":"object","properties":{"flow":{"type":"string"}},"required":["flow"]})),
+        obj("hm_flow_report", "查看最近一次或指定运行的结果、失败事件，或通过 compare_to 与基线运行做只读同条件复测比对", json!({
+            "type":"object",
+            "additionalProperties":false,
+            "properties":{
+                "flow":{"type":"string"},
+                "run":{"type":"string","description":"可选运行目录编号"},
+                "brief":{"type":"boolean","description":"只返回可核验的诊断摘要"},
+                "evidence_seq":{"type":"integer","minimum":1,"description":"配合 run 补查单条证据"},
+                "compare_to":{"type":"string","description":"可选基线运行目录编号（只读同条件比对）"}
+            },
+            "required":["flow"]
+        })),
         obj("hm_flow_info", "离线查看 flow 的输入与步骤", json!({"type":"object","properties":{"flow":{"type":"string"}},"required":["flow"]})),
         obj("hm_flow_run", "运行已保存的 flow：每步单独执行与记录，首败即停不重试；失败给出 from 续跑步号与 run_dir 里的失败现场", json!({
             "type":"object",
@@ -565,7 +737,9 @@ fn tool_defs() -> Value {
                 "dry_run":{"type":"boolean"},
                 "timeout_scale":{"type":"number"},
                 "preflight":{"type":"boolean"},
-                "record_trail":{"type":"boolean","description":"把本次运行的步骤也录进草稿"}
+                "record_trail":{"type":"boolean","description":"把本次运行的步骤也录进草稿"},
+                "diagnose":{"type":"object","description":"可选真机诊断配置（bundle/fixture/watch/web）"},
+                "brief":{"type":"boolean","description":"配合 diagnose 只回传精简结果及证据编号"}
             },
             "required":["flow"]
         })),

@@ -11,6 +11,8 @@ pub struct AppInfo {
     pub version_code: Option<u64>,
     pub module: Option<String>,
     pub ability: Option<String>,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub hap_hash: Option<String>,
 }
 
 impl AppInfo {
@@ -43,6 +45,7 @@ struct Module {
     module_name: String,
     main_element_name: Option<String>,
     main_ability: Option<String>,
+    hash_value: Option<String>,
 }
 
 impl Module {
@@ -112,6 +115,10 @@ fn parse_info(raw: &str, bundle: &str) -> Result<AppInfo, HmError> {
     Ok(AppInfo {
         module: entry.map(|m| m.module_name.clone()),
         ability: entry.and_then(Module::ability).map(str::to_owned),
+        hap_hash: entry
+            .and_then(|m| m.hash_value.as_deref())
+            .filter(|s| !s.trim().is_empty())
+            .map(|h| format!("bm_hap_hash:{}", h.trim())),
         bundle: parsed.name,
         version_name: parsed.version_name,
         version_code: parsed.version_code,
