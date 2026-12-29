@@ -2,6 +2,8 @@
 //!
 //! CLI 和 MCP 共用设备选择、快照和批次执行器。紧凑文本供模型阅读，结构化结果供客户端使用。
 
+mod screen;
+
 use hm_core::error::HmError;
 use hm_core::hdc::Hdc;
 use hm_core::lease::LeaseManager;
@@ -10,42 +12,72 @@ use hm_core::driver::UiDriver;
 use hm_core::session::Session;
 use serde_json::{json, Value};
 use std::io::{BufRead, Write};
-use std::sync::{Arc, Mutex};
+use std::sync::{mpsc, Arc, Mutex};
 
 fn main() {
-    let stdin = std::io::stdin();
-    let stdout = std::io::stdout();
+    let panel = screen::Screen::new();
+    std::thread::scope(|scope| {
+        let (tools, ordinary) = mpsc::sync_channel::<Value>(16);
+        let (frames, previews) = mpsc::sync_channel::<Value>(0);
+        scope.spawn(|| {
+            let mut native = true;
+            for req in previews {
+                let result = panel.frame(&req["params"]["arguments"], &mut native);
+                reply(&req["id"], Ok(result));
+            }
+        });
+
+        let enabled = panel.enabled;
+        scope.spawn(move || read_requests(tools, frames, enabled));
+        serve(ordinary, &panel);
+    });
+}
+
+fn read_requests(tools: mpsc::SyncSender<Value>, frames: mpsc::SyncSender<Value>, enabled: bool) {
+    for line in std::io::stdin().lock().lines().map_while(Result::ok) {
+        let Ok(req) = serde_json::from_str::<Value>(&line) else { continue };
+        if req.get("id").is_none() || !req["method"].is_string() {
+            continue;
+        }
+        // 只分流侧栏的只读请求。AI 工具仍按到达顺序执行，绝不并行注入或丢弃动作。
+        if enabled && req["method"] == "tools/call" && req["params"]["name"] == screen::FRAME {
+            if let Err(mpsc::TrySendError::Full(req) | mpsc::TrySendError::Disconnected(req)) =
+                frames.try_send(req)
+            {
+                reply(&req["id"], Ok(screen::unavailable("busy")));
+            }
+        } else if tools.send(req).is_err() {
+            break;
+        }
+    }
+}
+
+fn reply(id: &Value, result: Result<Value, Value>) {
+    let resp = match result {
+        Ok(data) => json!({ "jsonrpc":"2.0", "id":id, "result":data }),
+        Err(err) => json!({ "jsonrpc":"2.0", "id":id, "error":err }),
+    };
+    let line = resp.to_string();
+    let mut out = std::io::stdout().lock();
+    let _ = writeln!(out, "{line}");
+    let _ = out.flush();
+}
+
+fn serve(requests: mpsc::Receiver<Value>, panel: &screen::Screen) {
     let owner =
         std::env::var("HMOS_OWNER").unwrap_or_else(|_| format!("mcp-{}", std::process::id()));
     let target = std::env::var("HMOS_TARGET").ok();
     let session = Arc::new(Mutex::new(Session::new(&owner, target.as_deref())));
     let mut visual = hm_core::visual::VisualSession::default();
     let mut live_diag = hm_core::live_diag::LiveDiagnoseManager::default();
-    for line in stdin.lock().lines() {
-        let Ok(line) = line else { break };
-        if line.trim().is_empty() {
-            continue;
-        }
-        let Ok(req) = serde_json::from_str::<Value>(&line) else {
-            continue;
-        };
-        let id = req.get("id").cloned();
-        let Some(method) = req.get("method").and_then(Value::as_str) else {
-            continue;
-        };
-        // 通知无需应答。
-        if id.is_none() {
-            continue;
-        }
-        let params = req.get("params").cloned().unwrap_or(Value::Null);
-        let resp = match dispatch(method, &params, &session, &mut visual, &mut live_diag) {
-            Ok(result) => json!({ "jsonrpc": "2.0", "id": id, "result": result }),
-            Err(error) => json!({ "jsonrpc": "2.0", "id": id, "error": error }),
-        };
-        let mut out = stdout.lock();
-        let _ = writeln!(out, "{resp}");
-        let _ = out.flush();
+    for req in requests {
+        let method = req["method"].as_str().unwrap();
+        panel.foreground(method == "tools/call");
+        let result = dispatch(method, &req["params"], &session, &mut visual, &mut live_diag, panel);
+        panel.foreground(false);
+        reply(&req["id"], result);
     }
+    panel.close();
     live_diag.shutdown_all();
     let _ = tool_release(&session);
 }
@@ -56,16 +88,21 @@ fn dispatch(
     session: &Arc<Mutex<Session>>,
     visual: &mut hm_core::visual::VisualSession,
     live_diag: &mut hm_core::live_diag::LiveDiagnoseManager,
+    panel: &screen::Screen,
 ) -> Result<Value, Value> {
     Ok(match method {
         "initialize" => json!({
             "protocolVersion": match params["protocolVersion"].as_str() { Some("2024-11-05") => "2024-11-05", Some("2025-03-26") => "2025-03-26", _ => "2025-06-18" },
-            "capabilities": { "tools": {} },
+            "capabilities": if panel.enabled { json!({"tools":{}, "resources":{}}) } else { json!({"tools":{}}) },
+            "instructions":"使用鸿蒙真机时先调用 hm_status 确认连接和租约。使用 hm_elements 或 hm_visual 观察设备，不要轮询侧栏工具。",
             "serverInfo": { "name": "hmos-mcp", "version": env!("CARGO_PKG_VERSION") }
         }),
         "ping" => json!({}),
-        "tools/list" => json!({ "tools": tool_defs() }),
-        "tools/call" => call_tool(params, session, visual, live_diag),
+        "tools/list" => json!({ "tools": panel.tools(tool_defs()) }),
+        "resources/list" => panel.resources(),
+        "resources/read" => return panel.read(&params["uri"]),
+        "resources/templates/list" => json!({ "resourceTemplates": [] }),
+        "tools/call" => call_tool(params, session, visual, live_diag, panel),
         other => return Err(json!({ "code": -32601, "message": format!("未知方法 {other}") })),
     })
 }
@@ -75,13 +112,20 @@ fn call_tool(
     session: &Arc<Mutex<Session>>,
     visual: &mut hm_core::visual::VisualSession,
     live_diag: &mut hm_core::live_diag::LiveDiagnoseManager,
+    panel: &screen::Screen,
 ) -> Value {
     let Some(name) = params.get("name").and_then(Value::as_str) else {
         return tool_error("缺少工具名");
     };
     let args = params.get("arguments").cloned().unwrap_or(json!({}));
     let result = match name {
-        "hm_status" => tool_status(session),
+        "hm_status" => tool_status(&args, session, panel),
+        "hm_screen" if panel.enabled => {
+            if !args.as_object().is_some_and(|o| o.is_empty()) {
+                return tool_error("hm_screen 不接受参数。");
+            }
+            tool_status(&args, session, panel)
+        }
         "hm_mirror" => {
             if args.as_object().map(|o| o.len()) != Some(1) || !args["op"].is_string() {
                 return tool_error("投屏控制只接受 op 字段");
@@ -109,6 +153,7 @@ fn call_tool(
         "hm_flow_draft" => tool_flow_draft(&args, session).map(text_result),
         "hm_flow_publish" => tool_flow_publish(&args).map(text_result),
         "hm_release" => {
+            panel.close();
             visual.clear();
             live_diag.shutdown_all();
             tool_release(session).map(text_result)
@@ -142,7 +187,21 @@ fn capture_device_for<'a>(hdc: &'a Hdc, sess: &mut Session) -> Result<UiDriver<'
 
 // ---- 工具实现（返回紧凑文本）----
 
-fn tool_status(session: &Arc<Mutex<Session>>) -> Result<Value, HmError> {
+fn tool_status(
+    args: &Value,
+    session: &Arc<Mutex<Session>>,
+    panel: &screen::Screen,
+) -> Result<Value, HmError> {
+    let valid = args.as_object().is_some_and(|obj| obj.iter().all(|(key, val)| {
+        val.is_boolean() && panel.enabled && key == "screen"
+    }));
+    if !valid {
+        return Err(HmError::invalid_action("hm_status 参数无效。", "请查看工具定义。"));
+    }
+    let show = args["screen"] != false;
+    if !show {
+        panel.close();
+    }
     let mut sess = session.lock().unwrap();
     let report = hm_core::doctor::run(sess.target.as_deref());
     if let Some(target) = &report.target {
@@ -156,11 +215,12 @@ fn tool_status(session: &Arc<Mutex<Session>>) -> Result<Value, HmError> {
     let summary = lease
         .as_ref()
         .map_or_else(|| "空闲".into(), |l| format!("{} ({} ms)", l.owner, l.remaining_ms()));
-    Ok(structured(
-        format!("{}\nlease: {summary}", report.render()),
-        json!({"ok":report.ok,"target":report.target,"transport":report.transport,"checks":report.checks,"lease":lease,"owner":sess.owner}),
-        true,
-    ))
+    let mut data = json!(report);
+    data["lease"] = json!(lease);
+    data["owner"] = json!(sess.owner);
+    let mut result = structured(format!("{}\nlease: {summary}", report.render()), data, true);
+    panel.attach(&mut result, &report, &sess.owner, show);
+    Ok(result)
 }
 
 fn tool_apps(name: &str, args: &Value, session: &Arc<Mutex<Session>>) -> Result<Value, HmError> {
@@ -649,7 +709,7 @@ fn pixel_box_schema() -> Value {
 fn tool_defs() -> Value {
     let obj = |name: &str, desc: &str, schema: Value| json!({ "name": name, "description": desc, "inputSchema": schema });
     json!([
-        obj("hm_status", "检测 hdc/设备/租约状态，返回修复命令", json!({"type":"object","properties":{}})),
+        obj("hm_status", "真机操作前检查 HDC、读屏和租约，支持 MCP Apps 时自动打开只读侧栏。", json!({"type":"object","properties":{}})),
         obj("hm_mirror", "控制本机已授权的投屏。status 只读统计，reset-stats 重置统计，stop 请求结束共享。不会启动采集或返回图像。", json!({
             "type":"object","additionalProperties":false,"required":["op"],
             "properties":{"op":{"type":"string","enum":["status","reset-stats","stop"]}}

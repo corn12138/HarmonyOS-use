@@ -113,6 +113,15 @@ pub struct HmError {
 }
 
 impl HmError {
+    pub(crate) fn device_locked() -> Self {
+        Self::new(
+            FailureKind::DeviceLocked,
+            "设备已锁屏，无法确认应用界面。",
+            "手动解锁手机，回到目标页面后重新读屏。",
+            "当前是锁屏界面",
+        )
+    }
+
     pub fn new(
         kind: FailureKind,
         headline: impl Into<String>,

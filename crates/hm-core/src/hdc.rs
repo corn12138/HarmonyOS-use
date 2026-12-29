@@ -88,6 +88,11 @@ impl Hdc {
             Some(&"tconn") => 4,
             _ => 15,
         };
+        crate::preview::foreground(args, || self.direct_for(args, seconds))
+    }
+
+    pub(crate) fn direct_for(&self, args: &[&str], seconds: u64) -> Result<String, HmError> {
+        let subcommand = if args.first() == Some(&"-t") { args.get(2) } else { args.first() };
         let out = bounded_output(Command::new(&self.path).args(args), Duration::from_secs(seconds))
             .map_err(|e| {
                 if e.kind() == io::ErrorKind::TimedOut {

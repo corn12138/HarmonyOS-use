@@ -75,22 +75,35 @@ pub struct Layout {
     /// 根节点 bounds 推出的屏幕宽高，用于归一化坐标与 scroll。
     pub screen: Option<(i32, i32)>,
     pub elements: Vec<Element>,
+    #[serde(skip)]
+    pub(crate) locked: bool,
 }
 
 /// 解析完整布局：元素清单之外，额外取根节点的 bundleName 与屏幕尺寸。
 pub fn parse_layout_full(raw: &str) -> Layout {
+    parse_with(raw, &mut ())
+}
+
+pub(crate) trait Observer {
+    fn visit<'a>(&mut self, _depth: usize, _get: &dyn Fn(&str) -> Option<&'a str>,
+        _class: &str, _bundle: Option<&str>) {}
+}
+
+impl Observer for () {}
+
+pub(crate) fn parse_with(raw: &str, observer: &mut impl Observer) -> Layout {
     let mut layout = Layout::default();
     let raw = raw.trim();
     if raw.starts_with('<') {
         if let Ok(doc) = roxmltree::Document::parse(raw) {
             let root = doc.root_element();
             let viewport = screen_bounds(root.attribute("bounds"), &mut layout);
-            walk_xml(root, viewport, None, &mut layout);
+            walk_xml(root, viewport, None, &mut layout, 0, observer);
         }
     } else if let Ok(root) = serde_json::from_str::<serde_json::Value>(raw) {
         let attrs = root.get("attributes").unwrap_or(&root);
         let viewport = screen_bounds(attrs["bounds"].as_str(), &mut layout);
-        walk_json(&root, viewport, None, &mut layout);
+        walk_json(&root, viewport, None, &mut layout, 0, observer);
     }
     layout
 }
@@ -114,14 +127,20 @@ fn walk_xml(
     viewport: Option<Bounds>,
     parent_bundle: Option<&str>,
     layout: &mut Layout,
+    depth: usize,
+    observer: &mut impl Observer,
 ) {
-    if !node.is_element() || node.attribute("visible") == Some("false") {
+    if !node.is_element() || depth > 128 {
+        return;
+    }
+    if node.attribute("visible") == Some("false") {
         return;
     }
     let bundle = node
         .attribute("bundleName")
         .filter(|s| !s.is_empty())
         .or(parent_bundle);
+    observer.visit(depth, &|k| node.attribute(k), node.tag_name().name(), bundle);
     read_node(
         |key| node.attribute(key),
         node.tag_name().name(),
@@ -130,7 +149,7 @@ fn walk_xml(
         layout,
     );
     for child in node.children().filter(|c| c.is_element()) {
-        walk_xml(child, viewport, bundle, layout);
+        walk_xml(child, viewport, bundle, layout, depth + 1, observer);
     }
 }
 
@@ -139,6 +158,8 @@ fn walk_json(
     viewport: Option<Bounds>,
     parent_bundle: Option<&str>,
     layout: &mut Layout,
+    depth: usize,
+    observer: &mut impl Observer,
 ) {
     let attrs = node.get("attributes").unwrap_or(node);
     let get = |key: &str| match attrs.get(key)? {
@@ -153,10 +174,11 @@ fn walk_json(
     let bundle = get("bundleName")
         .filter(|s| !s.is_empty())
         .or(parent_bundle);
+    observer.visit(depth, &get, "Node", bundle);
     read_node(get, "Node", viewport, bundle, layout);
     if let Some(children) = node.get("children").and_then(|v| v.as_array()) {
         for child in children {
-            walk_json(child, viewport, bundle, layout);
+            walk_json(child, viewport, bundle, layout, depth + 1, observer);
         }
     }
 }
@@ -174,6 +196,12 @@ fn read_node<'a>(
     if layout.bundle.is_none() {
         layout.bundle = bundle.map(str::to_owned);
     }
+    let class = attr(&["type", "class"]);
+    let class = if class.is_empty() { default_class } else { class };
+    layout.locked |= matches!(bundle, Some("com.ohos.screenlock" | "com.huawei.hmos.screenlock"))
+        || matches!(class, "Keyguard" | "LockScreen")
+        || (bundle == Some("com.ohos.sceneboard")
+            && ["id", "key"].iter().any(|k| get(k) == Some("ScreenLockRootComponent")));
     let Some(mut bounds) = get("bounds").and_then(parse_bounds) else { return };
     if let Some((left, top, right, bottom)) = viewport {
         bounds = (bounds.0.max(left), bounds.1.max(top), bounds.2.min(right), bounds.3.min(bottom));
@@ -188,8 +216,6 @@ fn read_node<'a>(
     let identifier = attr(&["id", "key"]);
     let clickable = get("clickable") == Some("true");
     let scrollable = get("scrollable") == Some("true");
-    let class = attr(&["type", "class"]);
-    let class = if class.is_empty() { default_class } else { class };
     let editable = matches!(class, "TextInput" | "TextArea" | "Search" | "Web" | "ArkWeb");
     if text.is_empty()
         && hint.is_empty()

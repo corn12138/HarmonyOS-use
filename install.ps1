@@ -1,7 +1,7 @@
 param(
     [ValidateSet('codex','claude-code','claude-desktop','deepseek-harness','antigravity','generic')]
     [string]$Client,
-    [string]$Version = 'v0.2.0-preview.4',
+    [string]$Version = 'v0.2.0',
     [string]$InstallDir = (Join-Path $env:LOCALAPPDATA 'HarmonyOS-use'),
     [string]$FromDir,
     [switch]$NoPath
@@ -9,7 +9,7 @@ param(
 $ErrorActionPreference = 'Stop'
 if ($Version -notmatch '^v[0-9][a-zA-Z0-9.-]*$') { throw 'Invalid version tag.' }
 if ([System.Runtime.InteropServices.RuntimeInformation]::OSArchitecture -ne 'X64') {
-    throw 'This preview requires Windows x64. Use the source installation on other architectures.'
+    throw 'This package requires Windows x64. Use the source installation on other architectures.'
 }
 $archive = 'harmonyos-use-windows-x86_64.zip'
 $root = [System.IO.Path]::GetFullPath($InstallDir)

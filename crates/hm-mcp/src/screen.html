@@ -1,0 +1,330 @@
+<!doctype html>
+<html lang="zh-CN">
+<head>
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>HarmonyOS Screen</title>
+<style>
+  :root {
+    color-scheme: light dark;
+    --ink: light-dark(#202124, #efefef);
+    --muted: light-dark(#64676c, #aaaeb4);
+    --line: light-dark(#dadde1, #3b3d40);
+    --hover: light-dark(#f2f3f5, #2c2d30);
+    --ok: light-dark(#11865c, #50d696);
+    --warn: light-dark(#ad6b12, #ecaf61);
+    --ratio: .45;
+    font: 13px/1.45 -apple-system, BlinkMacSystemFont, "Segoe UI", sans-serif;
+    color: var(--ink);
+  }
+  :root[data-theme="light"] { color-scheme: light }
+  :root[data-theme="dark"] { color-scheme: dark }
+  * { box-sizing: border-box }
+  [hidden] { display: none !important }
+  body { margin: 0 }
+  main { padding: 12px 14px 16px; display: grid; justify-items: center; gap: 12px }
+  header, footer, button, #signal { display: flex; align-items: center }
+  header { width: 100%; gap: 9px; min-height: 22px; font-weight: 500 }
+  #signal { gap: 7px }
+  #dot { width: 8px; height: 8px; background: var(--muted); border-radius: 50% }
+  [data-tone="ok"] #dot { background: var(--ok) }
+  [data-tone="warn"] #dot { background: var(--warn) }
+  #route { color: var(--muted); font-size: 11px; border: 1px solid var(--line);
+    padding: 1px 6px; border-radius: 6px; font-weight: 550 }
+  time { margin-left: auto; font-size: 12px; font-variant-numeric: tabular-nums;
+    font-weight: 400; color: var(--muted) }
+  #device { width: min(100%, calc(var(--height) * var(--ratio) + 14px));
+    padding: 6px; background: #090a0c; border: 1px solid #383b40; border-radius: 26px;
+    box-shadow: inset 0 0 0 1px #1b1c20, 0 4px 12px #0002 }
+  #surface { position: relative; aspect-ratio: var(--ratio); border-radius: 19px;
+    overflow: hidden; background: #15171b }
+  img { display: block; width: 100%; height: 100%; object-fit: contain; background: black }
+  #placeholder { position: absolute; inset: 0; display: flex; flex-direction: column; align-items: center;
+    justify-content: center; text-align: center; gap: 8px; color: #b6bbc3; padding: 14px }
+  #placeholder strong { font-size: 15px; font-weight: 550; color: #f2f4f7 }
+  #hint { max-width: 17em; font-size: 12px; line-height: 1.6; text-wrap: balance }
+  svg { fill: none; stroke: currentColor; stroke-width: 1.7; stroke-linecap: round; stroke-linejoin: round }
+  #placeholder svg { margin-bottom: 6px; color: #9ba2ae; stroke-width: 1.35 }
+  footer { gap: 8px }
+  button { justify-content: center; gap: 7px; min-height: 34px; padding: 6px 14px;
+    border-radius: 9px; border: 1px solid var(--line); background: transparent; color: inherit;
+    font: inherit; cursor: pointer; white-space: nowrap }
+  button:hover:enabled { background: var(--hover) }
+  button:focus-visible { outline: 2px solid #599dec; outline-offset: 2px }
+  button:disabled { cursor: default; opacity: .45 }
+  #refresh[aria-busy="true"] svg { animation: turn .8s linear infinite }
+  @keyframes turn { to { transform: rotate(360deg) } }
+  @media(prefers-reduced-motion: reduce) { #refresh[aria-busy="true"] svg { animation: none } }
+  @media(max-width: 240px) {
+    main { padding-inline: 6px } button { padding-inline: 8px } time { display: none }
+  }
+</style>
+</head>
+<body>
+<main>
+  <header>
+    <div id="signal" role="status"><i id="dot"></i><span id="status">正在连接</span></div>
+    <span id="route" hidden></span>
+    <time title="最近一次收到画面"></time>
+  </header>
+  <div id="device">
+    <div id="surface">
+      <img hidden alt="当前鸿蒙设备的屏幕预览" draggable="false">
+      <div id="placeholder">
+        <svg width="32" height="36" viewBox="0 0 24 28" aria-hidden="true">
+          <rect x="5" y="2" width="14" height="24" rx="3"/><path d="M10 22h4M12 5h.01"/>
+        </svg>
+        <strong id="message">等待设备</strong>
+        <span id="hint"></span>
+      </div>
+    </div>
+  </div>
+  <footer>
+    <button id="pause" type="button" disabled>
+      <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+        <path id="pauseIcon" d="M5 3v10M11 3v10"/>
+      </svg><span>暂停</span>
+    </button>
+    <button id="refresh" type="button" disabled>
+      <svg width="15" height="15" viewBox="0 0 16 16" aria-hidden="true">
+        <path d="M13.5 6a5.8 5.8 0 1 0 0 4M13.5 2v4h-4"/>
+      </svg>刷新
+    </button>
+  </footer>
+</main>
+<script>
+(() => {
+  "use strict";
+  const $ = s => document.querySelector(s);
+  const root = document.documentElement, image = $("img"), clock = $("time");
+  const pause = $("#pause"), refresh = $("#refresh");
+  const requests = new Map();
+  let serial = 0, epoch = 0, view, timer, stale, maxHeight, lastHeight;
+  let disposed = false, ready = false, paused = false, inFlight = false, manual = false;
+  let onScreen = true, page = true, retry = 0, height = 0;
+  const visible = () => !disposed && !document.hidden && page && onScreen;
+  const watching = () => visible() && ready && view && !paused;
+  function send(body) {
+    window.parent.postMessage({jsonrpc:"2.0", ...body}, "*");
+  }
+  function rpc(method, params) {
+    const id = ++serial;
+    return new Promise((resolve, reject) => {
+      const timeout = setTimeout(() => {
+        requests.delete(id);
+        reject(new Error("timeout"));
+      }, 8000);
+      requests.set(id, {resolve, reject, timeout});
+      send({id, method, params});
+    });
+  }
+  function fit() {
+    // 有些宿主用 size-changed 的回报值重设 iframe 高度，不能再从该值扣一次工具栏。
+    const available = maxHeight || (innerHeight >= 380 ? innerHeight : 810);
+    if (!height || available !== lastHeight) {
+      const chrome = $("main").getBoundingClientRect().height - $("#surface").getBoundingClientRect().height;
+      height = Math.max(180, Math.min(1100, Math.floor(available - chrome)));
+      root.style.setProperty("--height", height + "px");
+    }
+    const h = Math.ceil($("main").getBoundingClientRect().height);
+    if (ready && !disposed && h !== lastHeight) {
+      lastHeight = h;
+      send({method:"ui/notifications/size-changed", params:{height:h, width:Math.ceil(innerWidth)}});
+    }
+  }
+  function context(info = {}) {
+    if (["light", "dark"].includes(info.theme)) root.dataset.theme = info.theme;
+    const dims = info.containerDimensions;
+    if (dims) maxHeight = dims.height || dims.maxHeight;
+    fit();
+  }
+  const states = {
+    ready:["正在连接","正在读取画面",""],
+    disabled:["预览已关闭","本次不显示画面","需要预览时请重新打开侧栏。"],
+    released:["预览已结束","已停止读屏","需要继续时请重新打开侧栏。"],
+    paused:["已暂停","画面已隐藏","点击下方继续即可恢复预览。"],
+    protected_screen:["隐私保护","画面已隐藏","离开敏感页面后自动恢复。"],
+    device_locked:["设备已锁定","等待解锁","请在手机上解锁。"],
+    lease_held:["设备被占用","画面已隐藏","其他会话正在使用这台设备。"],
+    device_ambiguous:["多台设备在线","请指定设备","选定要使用的手机后刷新。"],
+    device_unauthorized:["等待授权","尚未授权","请在手机上确认调试授权。"],
+    wifi_identity_unverified:["身份未核实","无法确认设备","请用 USB 接回原手机。"],
+    hdc_missing:["未找到 HDC","无法连接","请检查电脑上的 HDC 安装路径。"],
+    offline:["设备离线","等待连接","请检查 USB 或已配对的 Wi-Fi。"],
+    unavailable:["暂时无法预览","未收到画面","请检查设备后刷新。"]
+  };
+  function clear(state) {
+    clearTimeout(stale);
+    image.hidden = true;
+    image.removeAttribute("src");
+    clock.textContent = "";
+    $("#route").hidden = true;
+    $("#placeholder").hidden = false;
+    root.style.setProperty("--ratio", ".45");
+    $("#signal").dataset.tone = ["ready","paused","released","disabled"].includes(state) ? "" : "warn";
+    const offline = /^(wifi_|no_device|device_offline|usb_required)/.test(state);
+    const labels = states[state] || (offline ? states.offline : states.unavailable);
+    [$("#status").textContent, $("#message").textContent, $("#hint").textContent] = labels;
+  }
+  function controls() {
+    pause.disabled = !view;
+    pause.querySelector("span").textContent = paused ? "继续" : "暂停";
+    $("#pauseIcon").setAttribute("d", paused ? "M4 2l9 6-9 6z" : "M5 3v10M11 3v10");
+    refresh.disabled = !ready || paused || manual || disposed;
+    refresh.setAttribute("aria-busy", String(manual));
+  }
+  function stop() {
+    ++epoch;
+    manual = false;
+    clearTimeout(timer);
+    clearTimeout(stale);
+    image.hidden = true;
+    image.removeAttribute("src");
+  }
+  function schedule(ms = 0) {
+    clearTimeout(timer);
+    if (watching() && !inFlight) timer = setTimeout(poll, ms);
+  }
+  function bind(result) {
+    const info = result?._meta?.["harmonyos/preview"];
+    if (!info || disposed) return;
+    const token = typeof info.view === "string" && /^[a-f0-9]{32}$/.test(info.view) ? info.view : null;
+    if (token && view === token) return;
+    stop();
+    view = token;
+    retry = 0;
+    if (!view) paused = false;
+    clear(paused ? "paused" : info.state);
+    controls();
+    schedule();
+  }
+  async function display(body, current) {
+    if (body?.state !== "live" || body.frame?.mime_type !== "image/jpeg" || !body.frame.data) {
+      if (body?.state === "released" || body?.state === "wifi_identity_unverified") view = null;
+      clear(body?.state);
+      return false;
+    }
+    const next = new Image();
+    next.src = "data:image/jpeg;base64," + body.frame.data;
+    await next.decode();
+    if (!watching() || current !== epoch) return false;
+    root.style.setProperty("--ratio", String(next.naturalWidth / next.naturalHeight));
+    $("#placeholder").hidden = true;
+    image.src = next.src;
+    image.hidden = false;
+    $("#status").textContent = "已连接";
+    $("#signal").dataset.tone = "ok";
+    $("#route").textContent = ({usb:"USB",tcp:"Wi-Fi"})[body.transport] || "HDC";
+    $("#route").hidden = false;
+    clock.textContent = new Date().toTimeString().slice(0, 8);
+    clearTimeout(stale);
+    stale = setTimeout(() => clear("unavailable"), 7500);
+    return true;
+  }
+  async function poll() {
+    if (!watching() || inFlight) return;
+    const current = epoch, start = performance.now();
+    inFlight = true;
+    controls();
+    let delay = 2000;
+    try {
+      const result = await rpc("tools/call", {name:"hm_screen_frame", arguments:{view}});
+      if (!watching() || current !== epoch) return;
+      if (result?.isError) throw new Error("no frame");
+      const body = result?.structuredContent;
+      if (body?.state === "busy") delay = 300;
+      else if (await display(body, current)) delay = Math.max(80, 510 - (performance.now() - start));
+      retry = 0;
+    } catch {
+      if (current === epoch) {
+        clear("unavailable");
+        delay = Math.min(5000, 1000 * ++retry);
+      }
+    } finally {
+      inFlight = false;
+      manual = false;
+      controls();
+      schedule(current === epoch ? delay : 0);
+    }
+  }
+  pause.onclick = () => {
+    paused = !paused;
+    stop();
+    clear(paused ? "paused" : "ready");
+    controls();
+    schedule();
+  };
+  refresh.onclick = async () => {
+    if (!visible() || manual || paused) return;
+    manual = true;
+    controls();
+    if (inFlight) return;
+    if (view) return schedule();
+    inFlight = true;
+    controls();
+    try {
+      const result = await rpc("tools/call", {name:"hm_screen", arguments:{}});
+      if (!result?._meta?.["harmonyos/preview"]) throw new Error("no view");
+      bind(result);
+    } catch {
+      clear("unavailable");
+    } finally {
+      inFlight = false;
+      manual = false;
+      controls();
+      schedule();
+    }
+  };
+  function visibility() {
+    if (!visible()) {
+      stop();
+      if (view && !paused) clear("ready");
+    } else schedule();
+  }
+  addEventListener("message", ev => {
+    const msg = ev.data;
+    if (ev.source !== parent || msg?.jsonrpc !== "2.0" || disposed) return;
+    if (msg.id !== undefined && !msg.method) {
+      const pending = requests.get(msg.id);
+      if (!pending) return;
+      clearTimeout(pending.timeout);
+      requests.delete(msg.id);
+      if (msg.error) pending.reject(new Error("host error"));
+      else pending.resolve(msg.result);
+    } else if (msg.method === "ui/resource-teardown") {
+      disposed = true;
+      stop();
+      for (const p of requests.values()) { clearTimeout(p.timeout); p.reject(new Error("closed")); }
+      requests.clear();
+      send({id:msg.id, result:{}});
+    } else if (msg.method === "ui/notifications/tool-result") bind(msg.params);
+    else if (msg.method === "ui/notifications/host-context-changed") context(msg.params);
+    else if (msg.id !== undefined) send(msg.method === "ping" ? {id:msg.id,result:{}} :
+      {id:msg.id,error:{code:-32601,message:"Unknown method"}});
+  });
+  document.addEventListener("visibilitychange", visibility);
+  addEventListener("pagehide", () => {page = false; visibility()});
+  addEventListener("pageshow", () => {page = true; visibility()});
+  addEventListener("resize", fit);
+  if ("IntersectionObserver" in window) new IntersectionObserver(entries => {
+    onScreen = entries.some(e => e.isIntersecting);
+    visibility();
+  }).observe($("main"));
+  if ("ResizeObserver" in window) new ResizeObserver(fit).observe($("main"));
+  fit();
+  rpc("ui/initialize", {
+    protocolVersion:"2026-01-26",
+    appInfo:{name:"harmonyos-screen",version:"__HM_VERSION__"},
+    appCapabilities:{}
+  }).then(reply => {
+    if (disposed) return;
+    ready = true;
+    send({method:"ui/notifications/initialized",params:{}});
+    context(reply?.hostContext);
+    controls();
+    schedule();
+  }).catch(() => clear("unavailable"));
+})();
+</script>
+</body>
+</html>

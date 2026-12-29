@@ -85,7 +85,7 @@ pub mod fake {
     }
 
     pub fn layout(bundle: &str, elements: Vec<Element>) -> Layout {
-        Layout { bundle: Some(bundle.into()), screen: Some((1000, 2000)), elements }
+        Layout { bundle: Some(bundle.into()), screen: Some((1000, 2000)), elements, locked: false }
     }
 
     impl Device for FakeDevice {

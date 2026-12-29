@@ -73,6 +73,9 @@ impl<'a> UiDriver<'a> {
             }
         })?;
         let layout = uitest::parse_layout_full(&raw);
+        if layout.locked {
+            return Err(HmError::device_locked());
+        }
         if layout.elements.is_empty() && layout.screen.is_none() && layout.bundle.is_none() {
             return Err(HmError::uitest_unavailable(
                 "dumpLayout 无可交互元素（设备可能锁屏或当前页面非 UI）",
@@ -137,6 +140,23 @@ impl<'a> UiDriver<'a> {
     }
 
     fn capture_file(&self, command: &str, suffix: &str) -> Result<Vec<u8>, HmError> {
+        if let Some(pair) = crate::transport::Pair::for_target(self.target.as_deref())? {
+            // 截图、回传和清理必须走同一路径。断线重取时换随机文件名。
+            pair.with_route(self.hdc, true, |id| {
+                Self::capture_on(self.hdc, Some(id), command, suffix, None)
+            })
+        } else {
+            Self::capture_on(self.hdc, self.target.as_deref(), command, suffix, None)
+        }
+    }
+
+    pub(crate) fn capture_on(
+        hdc: &Hdc,
+        target: Option<&str>,
+        command: &str,
+        suffix: &str,
+        timeout_secs: Option<u64>,
+    ) -> Result<Vec<u8>, HmError> {
         let temp = tempfile::Builder::new()
             .prefix("hmos-")
             .suffix(suffix)
@@ -148,22 +168,24 @@ impl<'a> UiDriver<'a> {
         let capture = format!("{command} {remote}");
         let remove = format!("rm -f {remote}");
         let local = temp.path().to_string_lossy();
-        if let Some(pair) = crate::transport::Pair::for_target(self.target.as_deref())? {
-            // 这三步只涉及本帧的随机文件。校验一次后在同一条路径完成，断线才重新选路。
-            pair.with_route(self.hdc, true, |id| {
-                let received = self.hdc.direct(&["-t", id, "shell", &capture]).and_then(|_| {
-                    self.hdc.direct(&["-t", id, "file", "recv", &remote, &local])
-                });
-                let _ = self.hdc.direct(&["-t", id, "shell", &remove]);
-                received
-            })?;
-        } else {
-            let received = self.sh(&capture).and_then(|_| {
-                self.hdc.file_recv(self.target.as_deref(), &remote, &local)
-            });
-            let _ = self.sh(&remove);
-            received?;
-        }
+        let run = |args: &[&str]| {
+            let mut cmd = Vec::new();
+            if let Some(id) = target {
+                cmd.extend(["-t", id]);
+            }
+            cmd.extend_from_slice(args);
+            match timeout_secs {
+                Some(secs) if args == ["shell", capture.as_str()] && command.starts_with("uitest ") => {
+                    crate::preview::legacy_capture(|| hdc.direct_for(&cmd, secs))
+                }
+                Some(secs) => hdc.direct_for(&cmd, secs),
+                None => hdc.direct(&cmd),
+            }
+        };
+        let received = run(&["shell", &capture])
+            .and_then(|_| run(&["file", "recv", &remote, &local]));
+        let _ = run(&["shell", &remove]);
+        received?;
         std::fs::read(temp.path()).map_err(HmError::from_io)
     }
 }
@@ -255,7 +277,7 @@ impl Device for UiDriver<'_> {
     }
 }
 
-fn layout_command(prefix: &str) -> String {
+pub(crate) fn layout_command(prefix: &str) -> String {
     // 真机会把保存提示写到 stdout。只回传本次 dump 的文件，避免并发读屏串用快照。
     let template = shell_quote(&format!("{prefix}.XXXXXX"));
     format!(

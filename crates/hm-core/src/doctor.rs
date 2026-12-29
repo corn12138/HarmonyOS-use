@@ -10,6 +10,8 @@ pub struct Check {
     pub detail: String,
     /// 可直接复制的修复命令（ok 时为空）。
     pub fix: String,
+    #[serde(skip_serializing_if = "Option::is_none")]
+    pub reason: Option<String>,
 }
 
 #[derive(Debug, Clone, Serialize)]
@@ -31,6 +33,7 @@ pub fn run(target: Option<&str>) -> DoctorReport {
                 ok: true,
                 detail: format!("{} ({})", h.path.display(), h.version),
                 fix: String::new(),
+                reason: None,
             });
             Some(h)
         }
@@ -40,6 +43,7 @@ pub fn run(target: Option<&str>) -> DoctorReport {
                 ok: false,
                 detail: e.detail,
                 fix: e.next_step,
+                reason: Some(e.kind.as_str().to_owned()),
             });
             None
         }
@@ -59,6 +63,7 @@ pub fn run(target: Option<&str>) -> DoctorReport {
                 ok: true,
                 detail: if route == Transport::Usb { "USB" } else { "Wi-Fi" }.into(),
                 fix: String::new(),
+                reason: None,
             });
             return Ok(id);
         }
@@ -73,6 +78,7 @@ pub fn run(target: Option<&str>) -> DoctorReport {
                 ok: fix.is_empty(),
                 detail: format!("{:?}", t.state),
                 fix: fix.into(),
+                reason: None,
             });
         }
         let (id, route) = hdc.select_route(target, &targets)?;
@@ -83,31 +89,19 @@ pub fn run(target: Option<&str>) -> DoctorReport {
         Ok(id) => {
             // 传输已连接时再读一次布局，区分设备可见与 UI 自动化真正可用。
             match crate::driver::UiDriver::new(&hdc, Some(&id)).read_layout() {
-                Ok(layout) => {
-                    let locked = matches!(
-                        layout.bundle.as_deref(),
-                        Some("com.ohos.screenlock" | "com.huawei.hmos.screenlock")
-                    );
-                    checks.push(Check {
-                        name: "uitest".into(),
-                        ok: !locked,
-                        detail: if locked {
-                            "当前是锁屏界面".into()
-                        } else {
-                            format!("已读取 {} 个元素", layout.elements.len())
-                        },
-                        fix: if locked {
-                            "解锁手机后运行 hmos doctor".into()
-                        } else {
-                            String::new()
-                        },
-                    });
-                }
+                Ok(layout) => checks.push(Check {
+                    name: "uitest".into(),
+                    ok: true,
+                    detail: format!("已读取 {} 个元素", layout.elements.len()),
+                    fix: String::new(),
+                    reason: None,
+                }),
                 Err(e) => checks.push(Check {
                     name: "uitest".into(),
                     ok: false,
                     detail: e.detail,
                     fix: e.next_step,
+                    reason: Some(e.kind.as_str().to_owned()),
                 }),
             }
             Some(id)
@@ -122,6 +116,7 @@ pub fn run(target: Option<&str>) -> DoctorReport {
                     format!("{} {}", e.headline, e.detail)
                 },
                 fix: e.next_step,
+                reason: Some(e.kind.as_str().to_owned()),
             });
             None
         }

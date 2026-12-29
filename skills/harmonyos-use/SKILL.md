@@ -9,6 +9,12 @@ description: 用 HarmonyOS-use 驱动鸿蒙真机/模拟器：读屏、防呆点
 
 首次使用按[使用规范](../../docs/使用规范.md)准备 HDC、手机 USB 调试授权和客户端配置。预编译包与源码安装均可用 `hmos setup` 注册 MCP。调试开发中的应用还需准备项目 SDK、依赖和有效的调试签名。
 
+## 连接设备与预览
+
+先调用一次 `hm_status`，核对目标、授权和租约。只查看时用不带包名的 `hm_app_info` 确认前台。多台设备未指定、锁屏、未授权或其他会话占用时停下，不抢占设备。
+
+支持 MCP Apps 的 Codex 会自动打开右侧预览。用户想重新打开时用 `hm_screen`。模型不要调用 `hm_screen_frame` 或为预览循环读屏，照常用 `hm_elements` 和动作回执判断结果。用户要求不截图、不显示画面或需要私密输入时，用 `hm_status({"screen":false})` 关闭预览。用户接管或本次操作结束时用 `hm_release` 停止侧栏并释放本会话租约。
+
 ## 标准工作流
 
 开发版先用 `hm_elements(brief=true)` 读取带 ID 的语义行。已知要找什么可传 `query`，跟踪变化时保持同一查询并传上次的 `since`。已知多步合为一次 `hm_run_steps(brief=true)`。返回 `sN unchanged` 表示这次已重新读取设备。需要几何或完整属性时使用普通模式。

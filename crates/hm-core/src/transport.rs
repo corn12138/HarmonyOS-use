@@ -396,6 +396,33 @@ fn ensure_owner(pair: &Pair, owner: &str) -> Result<(), HmError> {
     mgr.check_free_or_owned(&pair.endpoint.to_string(), owner)
 }
 
+/// 旁路预览只使用已经连通的端点，不能和正在执行的命令竞争 tconn 或移除转发。
+pub(crate) fn preview_route(
+    hdc: &Hdc,
+    target: &str,
+    owner: &str,
+) -> Result<(String, Transport), HmError> {
+    let targets = hdc.list_targets()?;
+    if let Some(pair) = Pair::for_target(Some(target))? {
+        if pair.usb != target {
+            return Err(offline("wifi_identity_unverified"));
+        }
+        ensure_owner(&pair, owner)?;
+        if !connected(&targets, &pair.usb, Transport::Usb)
+            && !connected(&targets, &pair.endpoint.to_string(), Transport::Tcp)
+        {
+            return Err(offline("wifi_not_connected"));
+        }
+        let route = pair.choose(hdc, &targets)?;
+        let id = if route == Transport::Usb { pair.usb } else { pair.endpoint.to_string() };
+        return Ok((id, route));
+    }
+    LeaseManager::new()?.check_free_or_owned(target, owner)?;
+    let id = select_target(&targets, Some(target))?;
+    let route = targets.iter().find(|t| t.serial == id).map_or(Transport::Other, |t| t.transport);
+    Ok((id, route))
+}
+
 fn link_status(pair: &Pair, hdc: &Hdc, verified: bool) -> Result<LinkStatus, HmError> {
     let route = pair.route(hdc, &hdc.list_targets()?)?;
     Ok(LinkStatus {

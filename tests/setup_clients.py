@@ -28,9 +28,24 @@ def check(binaries, work):
                     {"jsonrpc":"2.0","method":"notifications/initialized"},
                     {"jsonrpc":"2.0","id":2,"method":"tools/list"},
                     {"jsonrpc":"2.0","id":3,"method":"tools/call","params":{"name":"hm_capabilities","arguments":{}}}]
+        requests.extend([
+            {"jsonrpc":"2.0","id":4,"method":"resources/list","params":{}},
+            {"jsonrpc":"2.0","id":5,"method":"resources/templates/list","params":{}},
+        ])
         p = subprocess.run([server], cwd=work, env=env, input="".join(json.dumps(i)+"\n" for i in requests),
                            capture_output=True,encoding="utf-8",timeout=8,check=True)
-        hello, tools, caps = [json.loads(row)["result"] for row in p.stdout.splitlines()]
+        replies = [json.loads(row) for row in p.stdout.splitlines()]
+        assert [r["id"] for r in replies] == [1,2,3,4,5]
+        hello, tools, caps, resources, templates = [r["result"] for r in replies]
+        resource, = resources["resources"]
+        assert "resources" in hello["capabilities"]
+        assert resource["mimeType"] == "text/html;profile=mcp-app"
+        assert resource["uri"].startswith("ui://harmonyos-use/screen-")
+        registry = {t["name"]: t for t in tools["tools"]}
+        for name in ("hm_status", "hm_screen"):
+            assert registry[name]["_meta"]["ui"]["resourceUri"] == resource["uri"]
+        assert registry["hm_screen_frame"]["_meta"]["ui"] == {"visibility":["app"]}
+        assert templates == {"resourceTemplates": []}
         assert "tools" in hello["capabilities"] and not caps.get("isError",False)
         schemas = {tool["name"]: tool["inputSchema"] for tool in tools["tools"]}
         assert {"hm_elements", "hm_debug_logs", "hm_dev_deploy", "hm_diagnose", "hm_mirror"} <= schemas.keys()

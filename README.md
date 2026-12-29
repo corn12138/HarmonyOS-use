@@ -11,19 +11,19 @@ CLI 与 MCP 共用 Rust 控制内核，通过鸿蒙的 `hdc`、`bm`、`aa` 和 `
 macOS 和 Linux 可以一条命令安装预编译版本并注册 Codex。其他客户端可将末尾参数换成 `claude-code`、`claude-desktop`、`deepseek-harness` 或 `antigravity`。
 
 ~~~sh
-curl -fsSL https://raw.githubusercontent.com/corn12138/HarmonyOS-use/v0.2.0-preview.4/install.sh | sh -s -- --client codex
+curl -fsSL https://raw.githubusercontent.com/corn12138/HarmonyOS-use/v0.2.0/install.sh | sh -s -- --client codex
 ~~~
 
 Windows x64 使用 PowerShell。
 
 ~~~powershell
-& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/corn12138/HarmonyOS-use/v0.2.0-preview.4/install.ps1'))) -Client codex
+& ([scriptblock]::Create((Invoke-RestMethod 'https://raw.githubusercontent.com/corn12138/HarmonyOS-use/v0.2.0/install.ps1'))) -Client codex
 ~~~
 
 已安装 Rust 1.89 或更高版本的开发者，也可以从 Git 标签安装相同版本的 CLI 和 MCP。
 
 ```bash
-cargo install --locked --git https://github.com/corn12138/HarmonyOS-use --tag v0.2.0-preview.4 hm-cli hm-mcp
+cargo install --locked --git https://github.com/corn12138/HarmonyOS-use --tag v0.2.0 hm-cli hm-mcp
 hmos --version
 hmos setup codex
 ```
@@ -103,6 +103,14 @@ hmos doctor
 
 启用会在手机上开启 [HDC 网络调试](https://developer.huawei.com/consumer/cn/doc/harmonyos-guides/hdc/)，切换调试模式可能短暂断开已有连接。启用期间请使用可信网络并保护本地 `~/.hmos-use/auto-link.json`。不再使用时，保持手机可连接并执行 `hmos link disable` 关闭调试端口和移除绑定。若关闭未确认，接回 USB 后重试。
 
+### 在 Codex 右侧查看手机
+
+在支持 MCP Apps 的 Codex 桌面端使用 HarmonyOS-use。AI 首次调用 `hm_status` 时，右侧会打开 **HarmonyOS Screen**。关闭标签后可用 `hm_screen` 再次打开。更新后请重新加载 MCP 服务。只看这个侧栏，手机端无需安装额外应用。
+
+侧栏通过 HDC 获取截图，显示连接方式和最近一次收到画面的时间。每次只读一帧，刷新速度取决于设备、连接和前台操作。预览遇到正在进行的读屏会等待，AI 仍使用自己的元素快照和视觉帧。点「暂停」立即隐藏画面，「继续」恢复。关闭侧栏或切到其他标签时停止请求，`hm_release` 结束本次预览。
+
+**请在输入敏感信息前暂停预览。** 全屏截图可能包含通知和私人内容。检测到锁屏、密码控件、其他会话持有设备或抓图失败时，侧栏清空画面。自绘控件等内容可能无法识别。传入 `hm_status({"screen":false})` 可关闭本次预览。启动 `hm-mcp` 前设置 `HMOS_SCREEN=0` 可禁用侧栏。
+
 ### 在 Mac 连续看画面，让 AI 按需读证据
 
 [Mirror Lab](examples/mirror/README.md) 提供鸿蒙调试应用源码和本地播放器。用自己的调试签名安装后，在手机上选择当前窗口或全屏并确认系统授权。全屏会显示其他应用和通知。视频只在本地解码，无音频，工具不保存视频，也不逐帧发送给模型。
@@ -134,11 +142,12 @@ hmos mirror stop
 
 ## MCP 接入
 
-`hm-mcp` 通过 stdio JSON-RPC 提供本地工具。当前预览版 `v0.2.0-preview.4` 提供 21 个工具，支持精简读屏、区域 OCR 和自绘界面的连续点击。
+`hm-mcp` 通过 stdio JSON-RPC 提供本地工具。`v0.2.0` 支持侧栏预览、精简读屏、区域 OCR 和自绘界面的连续点击。取帧工具 `hm_screen_frame` 仅供侧栏使用。
 
 | 工具 | 用途 |
 | --- | --- |
-| `hm_status` | hdc/设备/租约状态 + 修复命令 |
+| `hm_status` | 检查 HDC、设备和租约，自动关联预览。传入 `screen:false` 可关闭预览 |
+| `hm_screen` | 重新打开只读手机预览 |
 | `hm_capabilities` | 全部动作类型与字段（action_schema） |
 | `hm_apps`、`hm_app_info` | 过滤已安装包名，查看指定应用或前台应用的版本和启动入口 |
 | `hm_elements` | 读屏并登记快照，`since` 返回变化行和已移除的 ID。可用 `query` 筛选，`brief:true` 只发送一份可定位的文字行 |
@@ -155,7 +164,7 @@ hmos mirror stop
 | `hm_flow_run` | 运行 Flow，可传 `diagnose` 与 `brief:true` 返回诊断摘要 |
 | `hm_flow_draft` | 草稿录制：reset 开始，不带参数导出 |
 | `hm_flow_publish` | 校验后发布 flow 到仓库 |
-| `hm_release` | 释放设备租约并回收本 MCP 进程的实时诊断。独立播放器需单独停止 |
+| `hm_release` | 结束侧栏预览，释放本会话的设备租约并回收实时诊断。独立播放器需单独停止 |
 
 按实际使用的客户端注册。下面两条命令分别显示 Codex 的 TOML 和 Claude Code 的 JSON 配置片段，去掉 `--print` 即可写入。
 

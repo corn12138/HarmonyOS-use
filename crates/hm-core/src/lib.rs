@@ -17,6 +17,7 @@ pub mod lease;
 pub mod live_diag;
 pub mod mirror;
 pub mod outcome;
+pub mod preview;
 pub mod read_text;
 pub mod redact;
 pub mod screenshot;

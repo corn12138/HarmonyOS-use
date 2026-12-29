@@ -1,4 +1,4 @@
-name: Build and publish preview
+name: Build and publish HarmonyOS-use
 on:
   push:
     tags: ["v*"]
@@ -47,6 +47,8 @@ jobs:
           sh install.sh --from-dir dist --client codex
           python tests/setup_clients.py "$HOME/.local/bin"
           python tests/offline_device.py "$HOME/.local/bin"
+          python -B tests/screen_panel.py "$HOME/.local/bin"
+          python -B tests/auto_link.py "$HOME/.local/bin"
       - name: Test Windows installer and MCP
         if: runner.os == 'Windows'
         shell: pwsh
@@ -77,4 +79,6 @@ jobs:
           cd dist
           test "$(find . -name '*.sha256' | wc -l)" -eq 4
           sha256sum -c *.sha256
-          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --verify-tag --prerelease --title "HarmonyOS-use $GITHUB_REF_NAME" --notes-file ../docs/releases/"$GITHUB_REF_NAME".md
+          flags=(--latest)
+          if [[ "$GITHUB_REF_NAME" == *-* ]]; then flags=(--prerelease); fi
+          gh release create "$GITHUB_REF_NAME" * --repo "$GITHUB_REPOSITORY" --verify-tag "${flags[@]}" --title "HarmonyOS-use $GITHUB_REF_NAME" --notes-file ../docs/releases/"$GITHUB_REF_NAME".md
